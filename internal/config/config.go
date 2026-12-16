@@ -1,0 +1,221 @@
+// Package config loads and validates the jolang TOML configuration file.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+// Config is the root of jolang.toml.
+type Config struct {
+	// DataDir holds metadata and blocks. It must be an absolute path.
+	DataDir string `toml:"data_dir"`
+	// MasterKeyFile holds the key that seals access key secrets. It must be
+	// an absolute path outside DataDir, so a copy of the data never carries
+	// the key that opens it.
+	MasterKeyFile string `toml:"master_key_file"`
+	// Region is the region name clients sign requests for (SigV4 scope).
+	Region string `toml:"region"`
+	S3API  S3API  `toml:"s3_api"`
+	Limits Limits `toml:"limits"`
+	Log    Log    `toml:"log"`
+}
+
+// S3API configures the S3-compatible HTTP endpoint.
+type S3API struct {
+	// Listen is a host:port address, for example "127.0.0.1:3900".
+	Listen string `toml:"listen"`
+}
+
+// Limits bounds what a single client can make the server hold on to.
+type Limits struct {
+	// ReadHeaderTimeout caps how long a client may take to send request headers.
+	ReadHeaderTimeout Duration `toml:"read_header_timeout"`
+	// IdleTimeout closes keep-alive connections that stay idle this long.
+	IdleTimeout Duration `toml:"idle_timeout"`
+	// ShutdownTimeout is how long in-flight requests may finish on shutdown.
+	ShutdownTimeout Duration `toml:"shutdown_timeout"`
+	// MaxHeaderBytes caps the size of request headers.
+	MaxHeaderBytes int `toml:"max_header_bytes"`
+}
+
+// Log configures structured logging.
+type Log struct {
+	// Level is one of debug, info, warn, error.
+	Level string `toml:"level"`
+	// Format is text or json.
+	Format string `toml:"format"`
+}
+
+// Bounds for MaxHeaderBytes: below the minimum SigV4 headers no longer fit,
+// above the maximum a single client can pin too much memory.
+const (
+	MinHeaderBytes = 4 << 10
+	MaxHeaderBytes = 1 << 20
+)
+
+var regionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+// Duration is a time.Duration written as a string such as "10s" in TOML.
+type Duration struct {
+	time.Duration
+}
+
+// UnmarshalText parses strings accepted by time.ParseDuration.
+func (d *Duration) UnmarshalText(b []byte) error {
+	v, err := time.ParseDuration(string(b))
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", b, err)
+	}
+	d.Duration = v
+	return nil
+}
+
+// MarshalText writes the duration in time.Duration's string form.
+func (d Duration) MarshalText() ([]byte, error) {
+	return []byte(d.String()), nil
+}
+
+// Default returns the values used for every field the file leaves out.
+// It has no DataDir: that must always be chosen explicitly.
+func Default() Config {
+	return Config{
+		Region: "jolang",
+		S3API:  S3API{Listen: "127.0.0.1:3900"},
+		Limits: Limits{
+			ReadHeaderTimeout: Duration{10 * time.Second},
+			IdleTimeout:       Duration{120 * time.Second},
+			ShutdownTimeout:   Duration{30 * time.Second},
+			MaxHeaderBytes:    64 << 10,
+		},
+		Log: Log{Level: "info", Format: "text"},
+	}
+}
+
+// Load reads the TOML file at path on top of Default and validates it.
+func Load(path string) (Config, error) {
+	f, err := os.Open(path) // #nosec G304 -- the path is chosen by the operator.
+	if err != nil {
+		return Config{}, fmt.Errorf("open config: %w", err)
+	}
+	defer f.Close()
+	cfg, err := Parse(f)
+	if err != nil {
+		return Config{}, fmt.Errorf("config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Parse decodes TOML from r on top of Default and validates the result.
+// Unknown keys are rejected so a typo in a setting is never silently ignored.
+func Parse(r io.Reader) (Config, error) {
+	cfg := Default()
+	md, err := toml.NewDecoder(r).Decode(&cfg)
+	if err != nil {
+		return Config{}, fmt.Errorf("decode: %w", err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, len(undecoded))
+		for i, k := range undecoded {
+			keys[i] = k.String()
+		}
+		return Config{}, fmt.Errorf("unknown keys: %s", strings.Join(keys, ", "))
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Validate reports every invalid field at once.
+func (c Config) Validate() error {
+	var errs []error
+	switch {
+	case c.DataDir == "":
+		errs = append(errs, errors.New("data_dir is required"))
+	case !filepath.IsAbs(c.DataDir):
+		errs = append(errs, fmt.Errorf("data_dir must be an absolute path, got %q", c.DataDir))
+	}
+	switch {
+	case c.MasterKeyFile == "":
+		errs = append(errs, errors.New("master_key_file is required"))
+	case !filepath.IsAbs(c.MasterKeyFile):
+		errs = append(errs, fmt.Errorf("master_key_file must be an absolute path, got %q", c.MasterKeyFile))
+	case c.DataDir != "" && isWithin(c.MasterKeyFile, c.DataDir):
+		errs = append(errs, fmt.Errorf("master_key_file must be outside data_dir, got %q", c.MasterKeyFile))
+	}
+	if !regionPattern.MatchString(c.Region) {
+		errs = append(errs, fmt.Errorf("region must be 1-32 lowercase letters, digits or '-', got %q", c.Region))
+	}
+	if _, _, err := net.SplitHostPort(c.S3API.Listen); err != nil {
+		errs = append(errs, fmt.Errorf("s3_api.listen: %w", err))
+	}
+	errs = append(errs, c.Limits.validate()...)
+	errs = append(errs, c.Log.validate()...)
+	return errors.Join(errs...)
+}
+
+// isWithin reports whether path is dir or lies below it.
+func isWithin(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (l Limits) validate() []error {
+	var errs []error
+	positive := []struct {
+		name string
+		d    Duration
+	}{
+		{"limits.read_header_timeout", l.ReadHeaderTimeout},
+		{"limits.idle_timeout", l.IdleTimeout},
+		{"limits.shutdown_timeout", l.ShutdownTimeout},
+	}
+	for _, p := range positive {
+		if p.d.Duration <= 0 {
+			errs = append(errs, fmt.Errorf("%s must be greater than 0, got %s", p.name, p.d))
+		}
+	}
+	if l.MaxHeaderBytes < MinHeaderBytes || l.MaxHeaderBytes > MaxHeaderBytes {
+		errs = append(errs, fmt.Errorf("limits.max_header_bytes must be between %d and %d, got %d",
+			MinHeaderBytes, MaxHeaderBytes, l.MaxHeaderBytes))
+	}
+	return errs
+}
+
+func (l Log) validate() []error {
+	var errs []error
+	if _, err := l.SlogLevel(); err != nil {
+		errs = append(errs, err)
+	}
+	if l.Format != "text" && l.Format != "json" {
+		errs = append(errs, fmt.Errorf("log.format must be text or json, got %q", l.Format))
+	}
+	return errs
+}
+
+var logLevels = map[string]slog.Level{
+	"debug": slog.LevelDebug,
+	"info":  slog.LevelInfo,
+	"warn":  slog.LevelWarn,
+	"error": slog.LevelError,
+}
+
+// SlogLevel converts Level to a slog.Level.
+func (l Log) SlogLevel() (slog.Level, error) {
+	lvl, ok := logLevels[strings.ToLower(l.Level)]
+	if !ok {
+		return 0, fmt.Errorf("log.level must be debug, info, warn or error, got %q", l.Level)
+	}
+	return lvl, nil
+}

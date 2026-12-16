@@ -1,0 +1,74 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - contextcheck
+    - depguard
+    - errorlint
+    - gosec
+    - misspell
+    - noctx
+    - revive
+    - unconvert
+    - unparam
+  settings:
+    depguard:
+      rules:
+        # Imports flow one way: cmd -> adapters -> services -> domain.
+        # Services and domain never know about HTTP adapters.
+        services-and-domain:
+          files:
+            - "**/internal/object/**"
+            - "**/internal/bucket/**"
+            - "**/internal/meta/**"
+            - "**/internal/block/**"
+            - "**/internal/worker/**"
+            - "**/internal/config/**"
+            - "**/internal/logging/**"
+            - "**/internal/server/**"
+          deny:
+            - pkg: github.com/gewall/jolang/internal/s3api
+              desc: services and domain must not import the S3 HTTP adapter
+            - pkg: github.com/gewall/jolang/internal/adminapi
+              desc: services and domain must not import the admin HTTP adapter
+        domain:
+          files:
+            - "**/internal/meta/**"
+            - "**/internal/block/**"
+          deny:
+            - pkg: github.com/gewall/jolang/internal/object
+              desc: domain must not import services
+            - pkg: github.com/gewall/jolang/internal/bucket
+              desc: domain must not import services
+    revive:
+      rules:
+        - name: exported
+        - name: package-comments
+        - name: context-as-argument
+        - name: error-return
+        - name: error-strings
+        - name: receiver-naming
+        - name: var-naming
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      # Tests open files they created themselves, use plain HTTP to a local
+      # server, take contexts from t.Context() and keep helpers general.
+      - path: _test\.go
+        linters:
+          - contextcheck
+          - gosec
+          - noctx
+          - unparam
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/gewall/jolang

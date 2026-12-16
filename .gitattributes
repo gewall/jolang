@@ -1,0 +1,3 @@
+# Keep LF everywhere so gofmt and shell scripts behave the same on Windows.
+* text=auto eol=lf
+*.exe binary

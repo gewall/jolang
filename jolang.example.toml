@@ -1,0 +1,26 @@
+# jolang configuration. Copy to jolang.toml and adjust.
+# Unknown keys are rejected, so a typo never silently disables a setting.
+
+# Where metadata and blocks live. Must be an absolute path.
+data_dir = "/var/lib/jolang"
+
+# Seals access key secrets. Absolute path outside data_dir; `jolang init`
+# creates it. Back it up separately: without it no access key works.
+master_key_file = "/etc/jolang/master.key"
+
+# Region clients sign their requests for (aws --region jolang).
+region = "jolang"
+
+[s3_api]
+# Keep it on localhost and put a TLS reverse proxy (nginx) in front.
+listen = "127.0.0.1:3900"
+
+[limits]
+read_header_timeout = "10s"
+idle_timeout = "120s"
+shutdown_timeout = "30s"
+max_header_bytes = 65536
+
+[log]
+level = "info"   # debug, info, warn, error
+format = "text"  # text, json

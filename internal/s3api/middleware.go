@@ -1,0 +1,134 @@
+package s3api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"net/http"
+	"runtime/debug"
+	"strings"
+	"time"
+)
+
+type middleware func(http.Handler) http.Handler
+
+// chain wraps h so that mws[0] runs first.
+func chain(h http.Handler, mws ...middleware) http.Handler {
+	for i := len(mws) - 1; i >= 0; i-- {
+		h = mws[i](h)
+	}
+	return h
+}
+
+type requestIDKey struct{}
+
+// RequestID returns the request ID stored in ctx, or "" if there is none.
+func RequestID(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
+// newRequestID returns 16 upper-case hex characters, the shape of AWS IDs.
+func newRequestID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error since Go 1.24.
+	return strings.ToUpper(hex.EncodeToString(b[:]))
+}
+
+// withRequestID tags each request with an ID, in its context and response.
+func withRequestID(newID func() string) middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id := newID()
+			h := w.Header()
+			h.Set("X-Amz-Request-Id", id)
+			h.Set("Server", "jolang") // no version: it only helps an attacker.
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id)))
+		})
+	}
+}
+
+// statusWriter records the status code and body size written through it.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += int64(n)
+	return n, err
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// withAccessLog logs one line per request. It logs the path but never the
+// query string or headers: presigned URLs and Authorization carry signatures.
+func withAccessLog(logger *slog.Logger, now func() time.Time) middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := now()
+			sw := &statusWriter{ResponseWriter: w}
+			next.ServeHTTP(sw, r)
+			status := sw.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			logger.LogAttrs(r.Context(), slog.LevelInfo, "request",
+				slog.String("request_id", RequestID(r.Context())),
+				slog.String("method", r.Method),
+				slog.String("path", r.URL.Path),
+				slog.String("op", string(Resolve(r).Op)),
+				slog.Int("status", status),
+				slog.Int64("bytes", sw.bytes),
+				slog.Duration("duration", now().Sub(start)),
+				slog.String("remote", r.RemoteAddr),
+			)
+		})
+	}
+}
+
+// withRecover turns a panic into an InternalError response and a log entry,
+// so one bad request cannot take the server down.
+func withRecover(logger *slog.Logger) middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sw := &statusWriter{ResponseWriter: w}
+			defer recoverPanic(logger, sw, r)
+			next.ServeHTTP(sw, r)
+		})
+	}
+}
+
+// recoverPanic must be deferred directly: recover only works there.
+func recoverPanic(logger *slog.Logger, sw *statusWriter, r *http.Request) {
+	rec := recover()
+	if rec == nil {
+		return
+	}
+	if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+		panic(rec) // the standard way to abort a response; let net/http handle it.
+	}
+	logger.LogAttrs(r.Context(), slog.LevelError, "panic while serving request",
+		slog.String("request_id", RequestID(r.Context())),
+		slog.Any("panic", rec),
+		slog.String("stack", string(debug.Stack())),
+	)
+	if sw.status == 0 {
+		writeError(sw, r, ErrInternalError)
+	}
+}

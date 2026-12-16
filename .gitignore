@@ -1,0 +1,18 @@
+# Build output
+/bin/
+/dist/
+/jolang
+/jolang.exe
+
+# Test output
+*.test
+*.out
+coverage.*
+
+# Local configuration and data: may hold secrets and user objects
+/jolang.toml
+/data/
+
+# Editors
+.idea/
+.vscode/
