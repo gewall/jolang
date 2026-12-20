@@ -34,6 +34,15 @@ type objectService interface {
 	Delete(ctx context.Context, bucket, key string) error
 	DeleteMany(ctx context.Context, bucket string, keys []string) ([]object.DeleteResult, error)
 	List(ctx context.Context, in object.ListInput) (object.ListOutput, error)
+
+	CreateUpload(ctx context.Context, in object.CreateUploadInput) (meta.Upload, error)
+	UploadPart(ctx context.Context, in object.UploadPartInput) (meta.Part, error)
+	CompleteUpload(ctx context.Context, in object.CompleteInput) (meta.Object, error)
+	AbortUpload(ctx context.Context, bucket, key, uploadID string) error
+	ListParts(ctx context.Context, in object.ListPartsInput) (object.ListPartsOutput, error)
+	ListUploads(ctx context.Context, in object.ListUploadsInput) (object.ListUploadsOutput, error)
+
+	copier
 }
 
 // Options configures NewHandler. Zero fields select defaults; without
@@ -47,6 +56,14 @@ type Options struct {
 	Now func() time.Time
 	// Region is reported by GetBucketLocation and HeadBucket.
 	Region string
+	// RootDomain enables virtual-host style requests (bucket.RootDomain).
+	// Empty means path-style only.
+	RootDomain string
+	// RateLimit, when set, is asked once per authenticated request.
+	RateLimit rateLimiter
+	// BodyIdleTimeout cuts a request or response body that makes no
+	// progress for this long. Zero disables it.
+	BodyIdleTimeout time.Duration
 
 	Auth    authenticator
 	Buckets bucketService
@@ -66,6 +83,11 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
+// rateLimiter decides whether an access key may make another request.
+type rateLimiter interface {
+	Allow(accessKeyID string) bool
+}
+
 // call is one authenticated request on its way through an operation.
 type call struct {
 	w      http.ResponseWriter
@@ -83,24 +105,28 @@ type opFunc func(c *call) error
 // api dispatches resolved, authenticated requests to the handler registered
 // for their operation. New operations are added to ops; dispatch never changes.
 type api struct {
-	ops     map[Operation]opFunc
-	auth    authenticator
-	buckets bucketService
-	objects objectService
-	region  string
-	logger  *slog.Logger
+	ops        map[Operation]opFunc
+	auth       authenticator
+	buckets    bucketService
+	objects    objectService
+	region     string
+	rootDomain string
+	limit      rateLimiter
+	logger     *slog.Logger
 }
 
 // NewHandler returns the S3 API handler.
 func NewHandler(opts Options) http.Handler {
 	opts = opts.withDefaults()
 	a := &api{
-		ops:     map[Operation]opFunc{},
-		auth:    opts.Auth,
-		buckets: opts.Buckets,
-		objects: opts.Objects,
-		region:  opts.Region,
-		logger:  opts.Logger,
+		ops:        map[Operation]opFunc{},
+		auth:       opts.Auth,
+		buckets:    opts.Buckets,
+		objects:    opts.Objects,
+		region:     opts.Region,
+		rootDomain: opts.RootDomain,
+		limit:      opts.RateLimit,
+		logger:     opts.Logger,
 	}
 	if a.auth != nil && a.buckets != nil && a.objects != nil {
 		a.registerOps()
@@ -121,6 +147,14 @@ func (a *api) registerOps() {
 	a.ops[OpGetObject] = a.getObject
 	a.ops[OpHeadObject] = a.headObject
 	a.ops[OpDeleteObject] = a.deleteObject
+	a.ops[OpCreateMultipartUpload] = a.createMultipartUpload
+	a.ops[OpUploadPart] = a.uploadPart
+	a.ops[OpCompleteMultipartUpload] = a.completeMultipartUpload
+	a.ops[OpAbortMultipartUpload] = a.abortMultipartUpload
+	a.ops[OpListParts] = a.listParts
+	a.ops[OpListMultipartUploads] = a.listMultipartUploads
+	a.ops[OpCopyObject] = a.copyObject
+	a.ops[OpUploadPartCopy] = a.uploadPartCopy
 }
 
 // wrap applies the middleware every S3 request goes through, outermost first.
@@ -128,13 +162,14 @@ func wrap(h http.Handler, opts Options) http.Handler {
 	opts = opts.withDefaults()
 	return chain(h,
 		withRequestID(opts.NewRequestID),
-		withAccessLog(opts.Logger, opts.Now),
+		withAccessLog(opts.Logger, opts.Now, func(r *http.Request) Route { return ResolveHost(r, opts.RootDomain) }),
 		withRecover(opts.Logger),
+		withIdleTimeouts(opts.BodyIdleTimeout),
 	)
 }
 
 func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rt := Resolve(r)
+	rt := ResolveHost(r, a.rootDomain)
 	fn, ok := a.ops[rt.Op]
 	if !ok {
 		writeError(w, r, ErrNotImplemented)
@@ -143,6 +178,10 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id, err := a.auth.Verify(r)
 	if err != nil {
 		a.fail(w, r, err)
+		return
+	}
+	if a.limit != nil && !a.limit.Allow(id.AccessKeyID) {
+		writeError(w, r, ErrSlowDown)
 		return
 	}
 	// The body is only trusted once its signed hash checked out at EOF.

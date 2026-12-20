@@ -23,6 +23,7 @@ import (
 	"github.com/gewall/jolang/internal/logging"
 	"github.com/gewall/jolang/internal/meta/bboltstore"
 	"github.com/gewall/jolang/internal/object"
+	"github.com/gewall/jolang/internal/ratelimit"
 	"github.com/gewall/jolang/internal/s3api"
 	"github.com/gewall/jolang/internal/secret"
 	"github.com/gewall/jolang/internal/server"
@@ -122,11 +123,14 @@ func runServer(ctx context.Context, configPath string, logOut io.Writer, onListe
 	}
 
 	handler := s3api.NewHandler(s3api.Options{
-		Logger:  logger,
-		Region:  cfg.Region,
-		Auth:    auth.NewVerifier(st.keys, cfg.Region, time.Now),
-		Buckets: st.buckets,
-		Objects: st.objects,
+		Logger:          logger,
+		Region:          cfg.Region,
+		RootDomain:      cfg.S3API.RootDomain,
+		RateLimit:       ratelimit.New(cfg.Limits.RequestsPerSecond, cfg.Limits.RequestsBurst, time.Now),
+		BodyIdleTimeout: cfg.Limits.BodyIdleTimeout.Duration,
+		Auth:            auth.NewVerifier(st.keys, cfg.Region, time.Now),
+		Buckets:         st.buckets,
+		Objects:         st.objects,
 	})
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", cfg.S3API.Listen)

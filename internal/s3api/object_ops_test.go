@@ -76,7 +76,7 @@ func TestPutObject_Rejections(t *testing.T) {
 		{"object lock requested", "JKOWNER", []string{"X-Amz-Object-Lock-Mode", "GOVERNANCE"}, http.StatusNotImplemented, "NotImplemented"},
 		{"malformed Content-MD5", "JKOWNER", []string{"Content-Md5", "not base64!"}, http.StatusBadRequest, "InvalidDigest"},
 		{"Content-MD5 of the wrong length", "JKOWNER", []string{"Content-Md5", base64.StdEncoding.EncodeToString([]byte("short"))}, http.StatusBadRequest, "InvalidDigest"},
-		{"unknown checksum algorithm", "JKOWNER", []string{"X-Amz-Checksum-Crc64nvme", "AAAAAAAAAAA="}, http.StatusNotImplemented, "NotImplemented"},
+		{"unknown checksum algorithm", "JKOWNER", []string{"X-Amz-Checksum-Md5", "AAAAAAAAAAA="}, http.StatusNotImplemented, "NotImplemented"},
 		{"malformed checksum", "JKOWNER", []string{"X-Amz-Checksum-Crc32", "%%%"}, http.StatusBadRequest, "InvalidDigest"},
 		{"wrong checksum", "JKOWNER", []string{"X-Amz-Checksum-Crc32", b64crc32("other")}, http.StatusBadRequest, "BadDigest"},
 	}
@@ -88,6 +88,45 @@ func TestPutObject_Rejections(t *testing.T) {
 			}
 			wantError(t, hs.do("PUT", "/photos/a.txt", "hello", tt.headers...), tt.status, tt.code)
 		})
+	}
+}
+
+func TestPutObject_AWSChunkedUsesDecodedLength(t *testing.T) {
+	hs := newHarness()
+	var got object.PutInput
+	hs.objects.put = func(in object.PutInput) (meta.Object, error) {
+		got = in
+		return meta.Object{ETag: `"e"`}, nil
+	}
+
+	rec := hs.do("PUT", "/photos/a.txt", "encoded framing that is longer than the object",
+		"X-Amz-Content-Sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+		"X-Amz-Decoded-Content-Length", "5",
+		"Content-Encoding", "aws-chunked, gzip")
+
+	if rec.Code != http.StatusOK || got.Size != 5 || got.Headers.ContentEncoding != "gzip" {
+		t.Fatalf("status %d, size %d, stored encoding %q", rec.Code, got.Size, got.Headers.ContentEncoding)
+	}
+
+	for _, decoded := range []string{"", "-1", "five"} {
+		rec := hs.do("PUT", "/photos/a.txt", "x",
+			"X-Amz-Content-Sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER", "X-Amz-Decoded-Content-Length", decoded)
+		wantError(t, rec, http.StatusLengthRequired, "MissingContentLength")
+	}
+}
+
+func TestStoredEncoding(t *testing.T) {
+	tests := map[string]string{
+		"":                  "",
+		"aws-chunked":       "",
+		"AWS-Chunked,gzip":  "gzip",
+		"gzip, aws-chunked": "gzip",
+		"br, gzip":          "br, gzip",
+	}
+	for in, want := range tests {
+		if got := storedEncoding(in); got != want {
+			t.Errorf("storedEncoding(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

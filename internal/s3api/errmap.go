@@ -26,6 +26,8 @@ var errorMap = []struct {
 	{auth.ErrExpired, ErrAccessDenied.WithMessage("Request has expired."), false},
 	{auth.ErrUnsupported, ErrNotImplemented, true},
 	{auth.ErrPayloadMismatch, ErrContentSHA256Mismatch, false},
+	{auth.ErrMalformedChunk, ErrIncompleteBody, true},
+	{auth.ErrChecksumMismatch, ErrBadDigest, false},
 
 	{bucket.ErrAccessDenied, ErrAccessDenied, false},
 	{bucket.ErrInvalidName, ErrInvalidBucketName, true},
@@ -35,6 +37,7 @@ var errorMap = []struct {
 	{meta.ErrBucketNotFound, ErrNoSuchBucket, false},
 	{meta.ErrBucketNotEmpty, ErrBucketNotEmpty, false},
 	{meta.ErrObjectNotFound, ErrNoSuchKey, false},
+	{meta.ErrUploadNotFound, ErrNoSuchUpload, false},
 
 	{object.ErrInvalidKey, ErrInvalidArgument, true},
 	{object.ErrKeyTooLong, ErrKeyTooLong, false},
@@ -46,6 +49,13 @@ var errorMap = []struct {
 	{object.ErrInvalidRange, ErrInvalidRange, false},
 	{object.ErrInvalidDelete, ErrMalformedXML, false},
 	{object.ErrInvalidMaxKeys, ErrInvalidArgument, true},
+	{object.ErrInvalidPartNumber, ErrInvalidPartNumber, false},
+	{object.ErrInvalidPart, ErrInvalidPart, true},
+	{object.ErrInvalidPartOrder, ErrInvalidPartOrder, false},
+	{object.ErrEntityTooSmall, ErrEntityTooSmall, true},
+	{object.ErrInvalidCompletion, ErrMalformedXML, false},
+	{object.ErrRangeWithPart, ErrInvalidRequest, true},
+	{object.ErrCopyToSelf, ErrInvalidRequest, true},
 }
 
 // toS3Error returns the S3 error for err and whether err had an S3 meaning.

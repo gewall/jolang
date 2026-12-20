@@ -14,12 +14,20 @@ region = "jolang"
 [s3_api]
 # Keep it on localhost and put a TLS reverse proxy (nginx) in front.
 listen = "127.0.0.1:3900"
+# Optional: enables virtual-host style requests, e.g. photos.s3.example.com.
+# root_domain = "s3.example.com"
 
 [limits]
 read_header_timeout = "10s"
 idle_timeout = "120s"
 shutdown_timeout = "30s"
 max_header_bytes = 65536
+# Cut a request or response body that makes no progress for this long.
+body_idle_timeout = "60s"
+# Per access key; requests over the limit get 503 SlowDown and are retried
+# by SDKs with backoff. 0 disables the limit.
+requests_per_second = 500
+requests_burst = 1000
 
 [log]
 level = "info"   # debug, info, warn, error

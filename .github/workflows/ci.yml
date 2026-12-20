@@ -54,3 +54,33 @@ jobs:
       # govulncheck itself was released with.
       - name: govulncheck
         run: GOTOOLCHAIN="$(go env GOVERSION)" go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  fuzz:
+    name: fuzz (30s per target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Fuzz every target
+        run: FUZZTIME=30s bash scripts/fuzz.sh
+
+  gate:
+    name: gate (AWS CLI 5 GiB, rclone 10k files, memory)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install rclone
+        run: sudo apt-get update -q && sudo apt-get install -y -q rclone
+      - name: Show client versions
+        run: aws --version && rclone version | head -1
+      - name: Real clients against a real server
+        run: bash scripts/gate.sh

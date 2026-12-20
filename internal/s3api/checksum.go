@@ -2,36 +2,28 @@ package s3api
 
 import (
 	"bytes"
-	"crypto/sha1" // #nosec G505 -- an integrity checksum the client chose, not a security control.
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"hash"
-	"hash/crc32"
 	"io"
 	"net/http"
 	"strings"
-)
 
-// checksumAlgorithms are the x-amz-checksum-* headers jolang verifies.
-var checksumAlgorithms = map[string]func() hash.Hash{
-	"x-amz-checksum-crc32":  func() hash.Hash { return crc32.NewIEEE() },
-	"x-amz-checksum-crc32c": func() hash.Hash { return crc32.New(crc32.MakeTable(crc32.Castagnoli)) },
-	"x-amz-checksum-sha1":   sha1.New,
-	"x-amz-checksum-sha256": sha256.New,
-}
+	"github.com/gewall/jolang/internal/checksum"
+)
 
 // verifyChecksum wraps body so that a client-supplied x-amz-checksum-* header
 // is checked when the body reaches EOF. A checksum algorithm jolang does not
 // know is refused: silently skipping it would claim a verification that
-// never happened.
+// never happened. Checksums sent as aws-chunked trailers are verified by the
+// chunk decoder instead.
 func verifyChecksum(h http.Header, body io.Reader) (io.Reader, error) {
 	for name := range h {
-		lower := strings.ToLower(name)
-		if !strings.HasPrefix(lower, "x-amz-checksum-") || lower == "x-amz-checksum-type" {
+		if !checksum.IsValueHeader(name) {
 			continue
 		}
-		newHash, ok := checksumAlgorithms[lower]
+		lower := strings.ToLower(name)
+		sum, ok := checksum.New(lower)
 		if !ok {
 			return nil, ErrNotImplemented.WithMessage("The " + lower + " checksum is not supported by jolang.")
 		}
@@ -39,7 +31,7 @@ func verifyChecksum(h http.Header, body io.Reader) (io.Reader, error) {
 		if err != nil {
 			return nil, ErrInvalidDigest
 		}
-		return &checksumReader{r: body, h: newHash(), want: want}, nil
+		return &checksumReader{r: body, h: sum, want: want}, nil
 	}
 	return body, nil
 }

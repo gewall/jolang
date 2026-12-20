@@ -44,12 +44,16 @@ region = "id-jkt-1"
 
 [s3_api]
 listen = "0.0.0.0:9000"
+root_domain = "s3.example.com"
 
 [limits]
 read_header_timeout = "5s"
 idle_timeout = "1m"
 shutdown_timeout = "45s"
 max_header_bytes = 8192
+body_idle_timeout = "30s"
+requests_per_second = 50.5
+requests_burst = 100
 
 [log]
 level = "debug"
@@ -64,12 +68,15 @@ format = "json"
 		DataDir:       dir,
 		MasterKeyFile: key,
 		Region:        "id-jkt-1",
-		S3API:         S3API{Listen: "0.0.0.0:9000"},
+		S3API:         S3API{Listen: "0.0.0.0:9000", RootDomain: "s3.example.com"},
 		Limits: Limits{
 			ReadHeaderTimeout: Duration{5 * time.Second},
 			IdleTimeout:       Duration{time.Minute},
 			ShutdownTimeout:   Duration{45 * time.Second},
 			MaxHeaderBytes:    8192,
+			BodyIdleTimeout:   Duration{30 * time.Second},
+			RequestsPerSecond: 50.5,
+			RequestsBurst:     100,
 		},
 		Log: Log{Level: "debug", Format: "json"},
 	}
@@ -99,9 +106,15 @@ func TestParse_RejectsInvalidConfig(t *testing.T) {
 		{"uppercase region", line + "region = \"ID\"", "region must be"},
 		{"empty region", line + "region = \"\"", "region must be"},
 		{"listen without port", line + "[s3_api]\nlisten = \"localhost\"", "s3_api.listen"},
+		{"root domain with a port", line + "[s3_api]\nroot_domain = \"s3.example.com:3900\"", "s3_api.root_domain"},
+		{"root domain upper-case", line + "[s3_api]\nroot_domain = \"S3.Example.com\"", "s3_api.root_domain"},
+		{"root domain with a scheme", line + "[s3_api]\nroot_domain = \"https://s3.example.com\"", "s3_api.root_domain"},
 		{"zero read header timeout", line + "[limits]\nread_header_timeout = \"0s\"", "limits.read_header_timeout must be greater than 0"},
 		{"negative idle timeout", line + "[limits]\nidle_timeout = \"-1s\"", "limits.idle_timeout must be greater than 0"},
 		{"zero shutdown timeout", line + "[limits]\nshutdown_timeout = \"0s\"", "limits.shutdown_timeout must be greater than 0"},
+		{"zero body idle timeout", line + "[limits]\nbody_idle_timeout = \"0s\"", "limits.body_idle_timeout must be greater than 0"},
+		{"negative request rate", line + "[limits]\nrequests_per_second = -1.0", "limits.requests_per_second must not be negative"},
+		{"zero burst", line + "[limits]\nrequests_burst = 0", "limits.requests_burst must be at least 1"},
 		{"header limit too small", line + "[limits]\nmax_header_bytes = 1024", "limits.max_header_bytes must be between"},
 		{"header limit too large", line + "[limits]\nmax_header_bytes = 2097152", "limits.max_header_bytes must be between"},
 		{"unknown log level", line + "[log]\nlevel = \"trace\"", "log.level must be"},

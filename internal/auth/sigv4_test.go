@@ -291,8 +291,8 @@ func TestVerify_Rejections(t *testing.T) {
 		{"payload hash not hex", func(t *testing.T) *http.Request {
 			return signedRequest(t, "PUT", "http://jolang.local/photos/a.txt", nil, "not-a-hash", nil)
 		}, nil, signTime, ErrMalformed},
-		{"aws-chunked upload", func(t *testing.T) *http.Request {
-			return signedRequest(t, "PUT", "http://jolang.local/photos/a.txt", nil, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", nil)
+		{"SigV4a streaming upload", func(t *testing.T) *http.Request {
+			return signedRequest(t, "PUT", "http://jolang.local/photos/a.txt", nil, "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD", nil)
 		}, nil, signTime, ErrUnsupported},
 		{"header and query signature together", func(t *testing.T) *http.Request {
 			r := valid(t)

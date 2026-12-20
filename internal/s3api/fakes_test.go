@@ -93,6 +93,47 @@ type fakeObjects struct {
 	del        func(bucket, key string) error
 	deleteMany func(bucket string, keys []string) ([]object.DeleteResult, error)
 	list       func(object.ListInput) (object.ListOutput, error)
+
+	createUpload func(object.CreateUploadInput) (meta.Upload, error)
+	uploadPart   func(object.UploadPartInput) (meta.Part, error)
+	complete     func(object.CompleteInput) (meta.Object, error)
+	abort        func(bucket, key, id string) error
+	listParts    func(object.ListPartsInput) (object.ListPartsOutput, error)
+	listUploads  func(object.ListUploadsInput) (object.ListUploadsOutput, error)
+	copyObject   func(object.CopyInput) (meta.Object, error)
+	partCopy     func(object.UploadPartCopyInput) (meta.Part, error)
+}
+
+func (f *fakeObjects) Copy(_ context.Context, in object.CopyInput) (meta.Object, error) {
+	return f.copyObject(in)
+}
+
+func (f *fakeObjects) UploadPartCopy(_ context.Context, in object.UploadPartCopyInput) (meta.Part, error) {
+	return f.partCopy(in)
+}
+
+func (f *fakeObjects) CreateUpload(_ context.Context, in object.CreateUploadInput) (meta.Upload, error) {
+	return f.createUpload(in)
+}
+
+func (f *fakeObjects) UploadPart(_ context.Context, in object.UploadPartInput) (meta.Part, error) {
+	return f.uploadPart(in)
+}
+
+func (f *fakeObjects) CompleteUpload(_ context.Context, in object.CompleteInput) (meta.Object, error) {
+	return f.complete(in)
+}
+
+func (f *fakeObjects) AbortUpload(_ context.Context, bucket, key, id string) error {
+	return f.abort(bucket, key, id)
+}
+
+func (f *fakeObjects) ListParts(_ context.Context, in object.ListPartsInput) (object.ListPartsOutput, error) {
+	return f.listParts(in)
+}
+
+func (f *fakeObjects) ListUploads(_ context.Context, in object.ListUploadsInput) (object.ListUploadsOutput, error) {
+	return f.listUploads(in)
 }
 
 func (f *fakeObjects) Put(_ context.Context, in object.PutInput) (meta.Object, error) {

@@ -17,9 +17,107 @@ type fakeMeta struct {
 	objects map[string]meta.Object // bucket + "\x00" + key
 	puts    int
 	err     error // returned by PutObject, DeleteObject and ScanObjects when set
+
+	uploads     map[string]meta.Upload       // by upload ID
+	parts       map[string]map[int]meta.Part // by upload ID, then part number
+	completeErr error                        // returned by CompleteUpload when set
 }
 
-func newFakeMeta() *fakeMeta { return &fakeMeta{objects: map[string]meta.Object{}} }
+func newFakeMeta() *fakeMeta {
+	return &fakeMeta{
+		objects: map[string]meta.Object{},
+		uploads: map[string]meta.Upload{},
+		parts:   map[string]map[int]meta.Part{},
+	}
+}
+
+func (f *fakeMeta) CreateUpload(_ context.Context, u meta.Upload) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.uploads[u.ID] = u
+	f.parts[u.ID] = map[int]meta.Part{}
+	return nil
+}
+
+func (f *fakeMeta) GetUpload(_ context.Context, bucket, key, id string) (meta.Upload, error) {
+	u, ok := f.uploads[id]
+	if !ok || u.Bucket != bucket || u.Key != key {
+		return meta.Upload{}, meta.ErrUploadNotFound
+	}
+	return u, nil
+}
+
+func (f *fakeMeta) PutPart(ctx context.Context, bucket, key, id string, p meta.Part) error {
+	if _, err := f.GetUpload(ctx, bucket, key, id); err != nil {
+		return err
+	}
+	f.parts[id][p.Number] = p
+	return nil
+}
+
+func (f *fakeMeta) ListParts(ctx context.Context, bucket, key, id string) ([]meta.Part, error) {
+	if _, err := f.GetUpload(ctx, bucket, key, id); err != nil {
+		return nil, err
+	}
+	var out []meta.Part
+	for _, p := range f.parts[id] {
+		out = append(out, p)
+	}
+	slices.SortFunc(out, func(a, b meta.Part) int { return a.Number - b.Number })
+	return out, nil
+}
+
+func (f *fakeMeta) CompleteUpload(ctx context.Context, id string, used []meta.PartRef, o meta.Object) error {
+	if f.completeErr != nil {
+		return f.completeErr
+	}
+	if _, err := f.GetUpload(ctx, o.Bucket, o.Key, id); err != nil {
+		return err
+	}
+	for _, r := range used {
+		if p, ok := f.parts[id][r.Number]; !ok || p.ETag != r.ETag {
+			return meta.ErrPartChanged
+		}
+	}
+	f.objects[fk(o.Bucket, o.Key)] = o
+	delete(f.uploads, id)
+	delete(f.parts, id)
+	return nil
+}
+
+func (f *fakeMeta) AbortUpload(ctx context.Context, bucket, key, id string) error {
+	if _, err := f.GetUpload(ctx, bucket, key, id); err != nil {
+		return err
+	}
+	delete(f.uploads, id)
+	delete(f.parts, id)
+	return nil
+}
+
+func (f *fakeMeta) ScanUploads(_ context.Context, bucket, prefix string, fn func(meta.Upload) bool) error {
+	if f.err != nil {
+		return f.err
+	}
+	var all []meta.Upload
+	for _, u := range f.uploads {
+		if u.Bucket == bucket && strings.HasPrefix(u.Key, prefix) {
+			all = append(all, u)
+		}
+	}
+	slices.SortFunc(all, func(a, b meta.Upload) int {
+		if c := strings.Compare(a.Key, b.Key); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	for _, u := range all {
+		if fn(u) {
+			return nil
+		}
+	}
+	return nil
+}
 
 func fk(bucket, key string) string { return bucket + "\x00" + key }
 
@@ -118,5 +216,16 @@ func newTestService() (*Service, *fakeMeta, *fakeBlocks) {
 	m, b := newFakeMeta(), newFakeBlocks()
 	s := NewService(m, b, fixedClock)
 	s.blockSize = 2048
+	s.minPartSize = 100
+	s.rand = bytes.NewReader(counting(4096)) // deterministic, distinct upload IDs
 	return s, m, b
+}
+
+// counting returns n bytes 0, 1, 2, ... so successive reads differ.
+func counting(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i)
+	}
+	return b
 }

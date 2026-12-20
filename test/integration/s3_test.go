@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,26 +39,55 @@ import (
 const region = "jolang"
 
 type env struct {
-	url     string
-	owner   *s3.Client // may create buckets
-	reader  *s3.Client // a second key, no grants until a test gives some
-	readerI string
-	buckets *bucket.Service
-	presign *s3.PresignClient
-	ownerC  keys.Credentials
+	url      string
+	payloads *payloadLog // x-amz-content-sha256 of every request, in order
+	owner    *s3.Client  // may create buckets
+	reader   *s3.Client  // a second key, no grants until a test gives some
+	readerI  string
+	buckets  *bucket.Service
+	presign  *s3.PresignClient
+	ownerC   keys.Credentials
 }
 
-func newClient(url string, c keys.Credentials) *s3.Client {
+func newClient(url string, c keys.Credentials, httpClient ...*http.Client) *s3.Client {
 	return s3.New(s3.Options{
 		BaseEndpoint:     aws.String(url),
 		Region:           region,
 		UsePathStyle:     true,
 		Credentials:      credentials.NewStaticCredentialsProvider(c.AccessKeyID, c.SecretAccessKey, ""),
 		RetryMaxAttempts: 1,
+	}, func(o *s3.Options) {
+		if len(httpClient) > 0 {
+			o.HTTPClient = httpClient[0]
+		}
 	})
 }
 
-func setup(t *testing.T) env {
+// payloadLog records the payload signing mode of each request.
+type payloadLog struct {
+	mu    sync.Mutex
+	modes []string
+}
+
+func (p *payloadLog) add(mode string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.modes = append(p.modes, mode)
+}
+
+func (p *payloadLog) seen(mode string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Contains(p.modes, mode)
+}
+
+func setup(t *testing.T) env { return setupServer(t, false) }
+
+// setupTLS serves over HTTPS, where SDKs send aws-chunked bodies with
+// trailing checksums instead of signing the payload hash.
+func setupTLS(t *testing.T) env { return setupServer(t, true) }
+
+func setupServer(t *testing.T, useTLS bool) env {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -84,18 +114,29 @@ func setup(t *testing.T) env {
 		t.Fatal(err)
 	}
 	buckets := bucket.NewService(db, time.Now)
-	srv := httptest.NewServer(s3api.NewHandler(s3api.Options{
+	h := s3api.NewHandler(s3api.Options{
 		Region:  region,
 		Auth:    auth.NewVerifier(keySvc, region, time.Now),
 		Buckets: buckets,
 		Objects: object.NewService(db, blocks, time.Now),
-	}))
+	})
+	log := &payloadLog{}
+	recorder := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r.Header.Get("X-Amz-Content-Sha256"))
+		h.ServeHTTP(w, r)
+	})
+	var srv *httptest.Server
+	if useTLS {
+		srv = httptest.NewTLSServer(recorder)
+	} else {
+		srv = httptest.NewServer(recorder)
+	}
 	t.Cleanup(srv.Close)
 
-	owner := newClient(srv.URL, ownerC)
+	owner := newClient(srv.URL, ownerC, srv.Client())
 	return env{
-		url: srv.URL, owner: owner, reader: newClient(srv.URL, readerC), readerI: readerC.AccessKeyID,
-		buckets: buckets, presign: s3.NewPresignClient(owner), ownerC: ownerC,
+		url: srv.URL, payloads: log, owner: owner, reader: newClient(srv.URL, readerC, srv.Client()),
+		readerI: readerC.AccessKeyID, buckets: buckets, presign: s3.NewPresignClient(owner), ownerC: ownerC,
 	}
 }
 

@@ -35,10 +35,27 @@ func rejectUnsupportedHeaders(h http.Header) error {
 	return nil
 }
 
+// isStreaming reports an aws-chunked body; its framing was already
+// validated and is decoded by the authentication layer.
+func isStreaming(h http.Header) bool {
+	return strings.HasPrefix(h.Get("X-Amz-Content-Sha256"), "STREAMING-")
+}
+
+// storedEncoding drops aws-chunked, a transfer detail, from Content-Encoding.
+func storedEncoding(v string) string {
+	var kept []string
+	for _, e := range strings.Split(v, ",") {
+		if e = strings.TrimSpace(e); e != "" && !strings.EqualFold(e, "aws-chunked") {
+			kept = append(kept, e)
+		}
+	}
+	return strings.Join(kept, ", ")
+}
+
 func headersFrom(h http.Header) meta.Headers {
 	return meta.Headers{
 		ContentType:        h.Get("Content-Type"),
-		ContentEncoding:    h.Get("Content-Encoding"),
+		ContentEncoding:    storedEncoding(h.Get("Content-Encoding")),
 		ContentDisposition: h.Get("Content-Disposition"),
 		ContentLanguage:    h.Get("Content-Language"),
 		CacheControl:       h.Get("Cache-Control"),

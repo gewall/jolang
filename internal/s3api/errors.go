@@ -68,6 +68,8 @@ var (
 	ErrInvalidDigest                = Error{"InvalidDigest", "The Content-MD5 or checksum you specified is not valid.", http.StatusBadRequest}
 	ErrKeyTooLong                   = Error{"KeyTooLongError", "Your key is too long.", http.StatusBadRequest}
 	ErrMetadataTooLarge             = Error{"MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.", http.StatusBadRequest}
+	ErrEntityTooSmall               = Error{"EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size.", http.StatusBadRequest}
+	ErrInvalidPartNumber            = Error{"InvalidPartNumber", "The requested partnumber is not satisfiable.", http.StatusRequestedRangeNotSatisfiable}
 )
 
 // errorResponse is the XML body of an S3 error.

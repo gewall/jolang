@@ -35,6 +35,9 @@ type Config struct {
 type S3API struct {
 	// Listen is a host:port address, for example "127.0.0.1:3900".
 	Listen string `toml:"listen"`
+	// RootDomain enables virtual-host style requests: with "s3.example.com",
+	// photos.s3.example.com/a.jpg addresses bucket "photos". Optional.
+	RootDomain string `toml:"root_domain"`
 }
 
 // Limits bounds what a single client can make the server hold on to.
@@ -47,6 +50,13 @@ type Limits struct {
 	ShutdownTimeout Duration `toml:"shutdown_timeout"`
 	// MaxHeaderBytes caps the size of request headers.
 	MaxHeaderBytes int `toml:"max_header_bytes"`
+	// BodyIdleTimeout cuts a request or response body that makes no
+	// progress for this long.
+	BodyIdleTimeout Duration `toml:"body_idle_timeout"`
+	// RequestsPerSecond and RequestsBurst limit each access key; 0
+	// requests per second disables the limit.
+	RequestsPerSecond float64 `toml:"requests_per_second"`
+	RequestsBurst     int     `toml:"requests_burst"`
 }
 
 // Log configures structured logging.
@@ -64,7 +74,10 @@ const (
 	MaxHeaderBytes = 1 << 20
 )
 
-var regionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+var (
+	regionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	domainPattern = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+)
 
 // Duration is a time.Duration written as a string such as "10s" in TOML.
 type Duration struct {
@@ -97,6 +110,9 @@ func Default() Config {
 			IdleTimeout:       Duration{120 * time.Second},
 			ShutdownTimeout:   Duration{30 * time.Second},
 			MaxHeaderBytes:    64 << 10,
+			BodyIdleTimeout:   Duration{60 * time.Second},
+			RequestsPerSecond: 500,
+			RequestsBurst:     1000,
 		},
 		Log: Log{Level: "info", Format: "text"},
 	}
@@ -160,6 +176,9 @@ func (c Config) Validate() error {
 	if _, _, err := net.SplitHostPort(c.S3API.Listen); err != nil {
 		errs = append(errs, fmt.Errorf("s3_api.listen: %w", err))
 	}
+	if d := c.S3API.RootDomain; d != "" && !domainPattern.MatchString(d) {
+		errs = append(errs, fmt.Errorf("s3_api.root_domain must be a lower-case host name without port, got %q", d))
+	}
 	errs = append(errs, c.Limits.validate()...)
 	errs = append(errs, c.Log.validate()...)
 	return errors.Join(errs...)
@@ -180,11 +199,18 @@ func (l Limits) validate() []error {
 		{"limits.read_header_timeout", l.ReadHeaderTimeout},
 		{"limits.idle_timeout", l.IdleTimeout},
 		{"limits.shutdown_timeout", l.ShutdownTimeout},
+		{"limits.body_idle_timeout", l.BodyIdleTimeout},
 	}
 	for _, p := range positive {
 		if p.d.Duration <= 0 {
 			errs = append(errs, fmt.Errorf("%s must be greater than 0, got %s", p.name, p.d))
 		}
+	}
+	if l.RequestsPerSecond < 0 {
+		errs = append(errs, fmt.Errorf("limits.requests_per_second must not be negative, got %v", l.RequestsPerSecond))
+	}
+	if l.RequestsBurst < 1 {
+		errs = append(errs, fmt.Errorf("limits.requests_burst must be at least 1, got %d", l.RequestsBurst))
 	}
 	if l.MaxHeaderBytes < MinHeaderBytes || l.MaxHeaderBytes > MaxHeaderBytes {
 		errs = append(errs, fmt.Errorf("limits.max_header_bytes must be between %d and %d, got %d",

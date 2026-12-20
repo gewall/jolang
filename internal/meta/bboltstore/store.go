@@ -34,6 +34,8 @@ var (
 	bktObjects = []byte("objects")
 	bktRefs    = []byte("block_refs")
 	bktGC      = []byte("gc_queue")
+	bktUploads = []byte("uploads")
+	bktParts   = []byte("parts")
 
 	keySchema = []byte("schema_version")
 )
@@ -63,7 +65,7 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) initSchema(tx *bbolt.Tx) error {
-	for _, name := range [][]byte{bktMeta, bktKeys, bktBuckets, bktObjects, bktRefs, bktGC} {
+	for _, name := range [][]byte{bktMeta, bktKeys, bktBuckets, bktObjects, bktRefs, bktGC, bktUploads, bktParts} {
 		if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 			return fmt.Errorf("create %s: %w", name, err)
 		}
@@ -183,9 +185,13 @@ func (s *Store) DeleteBucket(ctx context.Context, name string) error {
 		if bk.Get([]byte(name)) == nil {
 			return meta.ErrBucketNotFound
 		}
+		// Objects and unfinished multipart uploads both keep a bucket alive:
+		// deleting it under an upload would orphan the upload's blocks.
 		prefix := objectKey(name, "")
-		if k, _ := tx.Bucket(bktObjects).Cursor().Seek(prefix); k != nil && bytes.HasPrefix(k, prefix) {
-			return meta.ErrBucketNotEmpty
+		for _, b := range [][]byte{bktObjects, bktUploads} {
+			if k, _ := tx.Bucket(b).Cursor().Seek(prefix); k != nil && bytes.HasPrefix(k, prefix) {
+				return meta.ErrBucketNotEmpty
+			}
 		}
 		return bk.Delete([]byte(name))
 	})
@@ -245,26 +251,28 @@ func (s *Store) GetObject(ctx context.Context, bucket, key string) (meta.Object,
 // PutObject stores o, replacing any object at the same key. In the same
 // transaction it references o's blocks and releases the replaced object's.
 func (s *Store) PutObject(ctx context.Context, o meta.Object) error {
-	return update(ctx, s.db, func(tx *bbolt.Tx) error {
-		if tx.Bucket(bktBuckets).Get([]byte(o.Bucket)) == nil {
-			return meta.ErrBucketNotFound
-		}
-		objs := tx.Bucket(bktObjects)
-		k := objectKey(o.Bucket, o.Key)
-		old, err := get[meta.Object](objs, k, nil)
-		if err != nil {
-			return err
-		}
-		if err := put(objs, k, o); err != nil {
-			return err
-		}
-		// Reference first, release second: a block shared by both versions
-		// never drops to zero.
-		if err := s.adjustRefs(tx, o.Blocks, 1); err != nil {
-			return err
-		}
-		return s.adjustRefs(tx, old.Blocks, -1)
-	})
+	return update(ctx, s.db, func(tx *bbolt.Tx) error { return s.putObjectTx(tx, o) })
+}
+
+func (s *Store) putObjectTx(tx *bbolt.Tx, o meta.Object) error {
+	if tx.Bucket(bktBuckets).Get([]byte(o.Bucket)) == nil {
+		return meta.ErrBucketNotFound
+	}
+	objs := tx.Bucket(bktObjects)
+	k := objectKey(o.Bucket, o.Key)
+	old, err := get[meta.Object](objs, k, nil)
+	if err != nil {
+		return err
+	}
+	if err := put(objs, k, o); err != nil {
+		return err
+	}
+	// Reference first, release second: a block shared by both versions
+	// never drops to zero.
+	if err := s.adjustRefs(tx, o.Blocks, 1); err != nil {
+		return err
+	}
+	return s.adjustRefs(tx, old.Blocks, -1)
 }
 
 // DeleteObject removes bucket/key and releases its blocks.

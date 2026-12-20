@@ -34,6 +34,14 @@ type Store interface {
 	DeleteObject(ctx context.Context, bucket, key string) error
 	ScanObjects(ctx context.Context, bucket, prefix, after string, fn meta.ScanFunc) error
 
+	CreateUpload(ctx context.Context, u meta.Upload) error
+	GetUpload(ctx context.Context, bucket, key, id string) (meta.Upload, error)
+	PutPart(ctx context.Context, bucket, key, id string, p meta.Part) error
+	ListParts(ctx context.Context, bucket, key, id string) ([]meta.Part, error)
+	CompleteUpload(ctx context.Context, id string, used []meta.PartRef, o meta.Object) error
+	AbortUpload(ctx context.Context, bucket, key, id string) error
+	ScanUploads(ctx context.Context, bucket, prefix string, fn func(meta.Upload) bool) error
+
 	BlockRefs(ctx context.Context, h block.Hash) (uint64, error)
 	PendingGC(ctx context.Context) ([]block.Hash, error)
 }
@@ -48,6 +56,10 @@ func Run(t *testing.T, newStore func(t *testing.T) Store) {
 	t.Run("block refs", func(t *testing.T) { testBlockRefs(t, newStore(t)) })
 	t.Run("scan", func(t *testing.T) { testScan(t, newStore(t)) })
 	t.Run("cancelled context", func(t *testing.T) { testCancelled(t, newStore(t)) })
+	t.Run("uploads", func(t *testing.T) { testUploads(t, newStore(t)) })
+	t.Run("complete upload", func(t *testing.T) { testCompleteUpload(t, newStore(t)) })
+	t.Run("abort upload", func(t *testing.T) { testAbortUpload(t, newStore(t)) })
+	t.Run("scan uploads", func(t *testing.T) { testScanUploads(t, newStore(t)) })
 }
 
 var created = time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
@@ -370,5 +382,205 @@ func testCancelled(t *testing.T, s Store) {
 	err := s.ScanObjects(ctx, "photos", "", "", func(meta.Object) (string, bool) { return "", false })
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("ScanObjects = %v, want context.Canceled", err)
+	}
+}
+
+func upload(bucket, key, id string) meta.Upload {
+	return meta.Upload{
+		ID: id, Bucket: bucket, Key: key, Initiated: created,
+		Headers: meta.Headers{ContentType: "video/mp4"}, UserMeta: map[string]string{"owner": "algi"},
+	}
+}
+
+func part(n int, etag string, blocks ...block.Ref) meta.Part {
+	var size int64
+	for _, b := range blocks {
+		size += b.Size
+	}
+	return meta.Part{Number: n, Size: size, ETag: etag, Modified: created, Blocks: blocks}
+}
+
+const uploadID = "0000000000000001aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func mustCreateUpload(t *testing.T, s Store, bucket, key, id string) {
+	t.Helper()
+	if err := s.CreateUpload(t.Context(), upload(bucket, key, id)); err != nil {
+		t.Fatalf("CreateUpload: %v", err)
+	}
+}
+
+func refCount(t *testing.T, s Store, r block.Ref) uint64 {
+	t.Helper()
+	n, err := s.BlockRefs(t.Context(), r.Hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func testUploads(t *testing.T, s Store) {
+	ctx := t.Context()
+	mustCreateBucket(t, s, "photos")
+	mustCreateUpload(t, s, "photos", "big.mp4", uploadID)
+
+	got, err := s.GetUpload(ctx, "photos", "big.mp4", uploadID)
+	if err != nil {
+		t.Fatalf("GetUpload: %v", err)
+	}
+	if diff := cmp.Diff(upload("photos", "big.mp4", uploadID), got, equateTime); diff != "" {
+		t.Errorf("GetUpload mismatch (-want +got):\n%s", diff)
+	}
+	for _, miss := range []struct{ bucket, key, id string }{
+		{"photos", "other.mp4", uploadID}, {"photos", "big.mp4", "nope"}, {"other", "big.mp4", uploadID},
+	} {
+		if _, err := s.GetUpload(ctx, miss.bucket, miss.key, miss.id); !errors.Is(err, meta.ErrUploadNotFound) {
+			t.Errorf("GetUpload(%v) = %v, want ErrUploadNotFound", miss, err)
+		}
+	}
+	if err := s.CreateUpload(ctx, upload("missing", "k", uploadID)); !errors.Is(err, meta.ErrBucketNotFound) {
+		t.Errorf("CreateUpload in a missing bucket = %v, want ErrBucketNotFound", err)
+	}
+
+	a, b, c := ref("part-a"), ref("part-b"), ref("part-c")
+	if err := s.PutPart(ctx, "photos", "big.mp4", uploadID, part(2, `"e2"`, b)); err != nil {
+		t.Fatalf("PutPart: %v", err)
+	}
+	if err := s.PutPart(ctx, "photos", "big.mp4", uploadID, part(1, `"e1"`, a)); err != nil {
+		t.Fatal(err)
+	}
+	// Uploading part 2 again replaces it and releases the old blocks.
+	if err := s.PutPart(ctx, "photos", "big.mp4", uploadID, part(2, `"e2b"`, c)); err != nil {
+		t.Fatal(err)
+	}
+	if refCount(t, s, a) != 1 || refCount(t, s, b) != 0 || refCount(t, s, c) != 1 {
+		t.Errorf("refs a=%d b=%d c=%d, want 1, 0, 1", refCount(t, s, a), refCount(t, s, b), refCount(t, s, c))
+	}
+	parts, err := s.ListParts(ctx, "photos", "big.mp4", uploadID)
+	if err != nil {
+		t.Fatalf("ListParts: %v", err)
+	}
+	if len(parts) != 2 || parts[0].Number != 1 || parts[1].Number != 2 || parts[1].ETag != `"e2b"` {
+		t.Fatalf("ListParts = %+v, want parts 1 and 2 (the new version)", parts)
+	}
+	if err := s.PutPart(ctx, "photos", "big.mp4", "nope", part(1, `"x"`)); !errors.Is(err, meta.ErrUploadNotFound) {
+		t.Errorf("PutPart to a missing upload = %v, want ErrUploadNotFound", err)
+	}
+	if _, err := s.ListParts(ctx, "photos", "big.mp4", "nope"); !errors.Is(err, meta.ErrUploadNotFound) {
+		t.Errorf("ListParts of a missing upload = %v, want ErrUploadNotFound", err)
+	}
+
+	// An unfinished upload keeps its bucket alive.
+	if err := s.DeleteBucket(ctx, "photos"); !errors.Is(err, meta.ErrBucketNotEmpty) {
+		t.Errorf("DeleteBucket with a pending upload = %v, want ErrBucketNotEmpty", err)
+	}
+}
+
+func testCompleteUpload(t *testing.T, s Store) {
+	ctx := t.Context()
+	mustCreateBucket(t, s, "photos")
+	old := ref("previous version")
+	if err := s.PutObject(ctx, obj("photos", "big.mp4", old)); err != nil {
+		t.Fatal(err)
+	}
+	mustCreateUpload(t, s, "photos", "big.mp4", uploadID)
+	a, b, unused := ref("part-a"), ref("part-b"), ref("part-unused")
+	for _, p := range []meta.Part{part(1, `"e1"`, a), part(2, `"e2"`, b), part(3, `"e3"`, unused)} {
+		if err := s.PutPart(ctx, "photos", "big.mp4", uploadID, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	o := obj("photos", "big.mp4", a, b)
+	o.PartSizes = []int64{a.Size, b.Size}
+
+	if err := s.CompleteUpload(ctx, uploadID, []meta.PartRef{{Number: 1, ETag: `"e1"`}, {Number: 2, ETag: `"stale"`}}, o); !errors.Is(err, meta.ErrPartChanged) {
+		t.Fatalf("Complete with a stale ETag = %v, want ErrPartChanged", err)
+	}
+	if err := s.CompleteUpload(ctx, uploadID, []meta.PartRef{{Number: 1, ETag: `"e1"`}, {Number: 4, ETag: `"e4"`}}, o); !errors.Is(err, meta.ErrPartChanged) {
+		t.Fatalf("Complete with a missing part = %v, want ErrPartChanged", err)
+	}
+	if err := s.CompleteUpload(ctx, uploadID, []meta.PartRef{{Number: 1, ETag: `"e1"`}, {Number: 2, ETag: `"e2"`}}, o); err != nil {
+		t.Fatalf("CompleteUpload: %v", err)
+	}
+
+	got, err := s.GetObject(ctx, "photos", "big.mp4")
+	if err != nil {
+		t.Fatalf("GetObject after complete: %v", err)
+	}
+	if diff := cmp.Diff(o, got, equateTime); diff != "" {
+		t.Errorf("completed object mismatch (-want +got):\n%s", diff)
+	}
+	if refCount(t, s, a) != 1 || refCount(t, s, b) != 1 || refCount(t, s, unused) != 0 || refCount(t, s, old) != 0 {
+		t.Errorf("refs a=%d b=%d unused=%d old=%d, want 1, 1, 0, 0",
+			refCount(t, s, a), refCount(t, s, b), refCount(t, s, unused), refCount(t, s, old))
+	}
+	pending, _ := s.PendingGC(ctx)
+	if !slices.Contains(pending, unused.Hash) || !slices.Contains(pending, old.Hash) || slices.Contains(pending, a.Hash) {
+		t.Errorf("GC queue = %v, want the unused part and the old version only", pending)
+	}
+	if _, err := s.GetUpload(ctx, "photos", "big.mp4", uploadID); !errors.Is(err, meta.ErrUploadNotFound) {
+		t.Errorf("upload still present after complete: %v", err)
+	}
+	if err := s.CompleteUpload(ctx, uploadID, nil, o); !errors.Is(err, meta.ErrUploadNotFound) {
+		t.Errorf("second CompleteUpload = %v, want ErrUploadNotFound", err)
+	}
+}
+
+func testAbortUpload(t *testing.T, s Store) {
+	ctx := t.Context()
+	mustCreateBucket(t, s, "photos")
+	mustCreateUpload(t, s, "photos", "big.mp4", uploadID)
+	a := ref("part-a")
+	if err := s.PutPart(ctx, "photos", "big.mp4", uploadID, part(1, `"e1"`, a)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.AbortUpload(ctx, "photos", "big.mp4", uploadID); err != nil {
+		t.Fatalf("AbortUpload: %v", err)
+	}
+	if refCount(t, s, a) != 0 {
+		t.Errorf("aborted part still referenced %d times", refCount(t, s, a))
+	}
+	if err := s.AbortUpload(ctx, "photos", "big.mp4", uploadID); !errors.Is(err, meta.ErrUploadNotFound) {
+		t.Errorf("second AbortUpload = %v, want ErrUploadNotFound", err)
+	}
+	if err := s.DeleteBucket(ctx, "photos"); err != nil {
+		t.Errorf("DeleteBucket after abort = %v", err)
+	}
+}
+
+func testScanUploads(t *testing.T, s Store) {
+	ctx := t.Context()
+	mustCreateBucket(t, s, "photos")
+	mustCreateBucket(t, s, "photos2")
+	ids := []string{
+		"0000000000000001aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"0000000000000002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+	mustCreateUpload(t, s, "photos", "b", ids[1])
+	mustCreateUpload(t, s, "photos", "b", ids[0])
+	mustCreateUpload(t, s, "photos", "a", ids[1])
+	mustCreateUpload(t, s, "photos", "x/1", ids[0])
+	mustCreateUpload(t, s, "photos2", "a", ids[0])
+
+	scan := func(prefix string, stopAfter int) []string {
+		t.Helper()
+		var got []string
+		err := s.ScanUploads(ctx, "photos", prefix, func(u meta.Upload) bool {
+			got = append(got, u.Key+"@"+u.ID[15:16])
+			return len(got) == stopAfter
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := scan("", 0); !slices.Equal(got, []string{"a@2", "b@1", "b@2", "x/1@1"}) {
+		t.Errorf("all uploads = %v", got)
+	}
+	if got := scan("x/", 0); !slices.Equal(got, []string{"x/1@1"}) {
+		t.Errorf("prefix x/ = %v", got)
+	}
+	if got := scan("", 2); !slices.Equal(got, []string{"a@2", "b@1"}) {
+		t.Errorf("stopped scan = %v", got)
 	}
 }

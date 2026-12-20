@@ -13,6 +13,7 @@ require (
 	github.com/google/go-cmp v0.7.0
 	github.com/spf13/cobra v1.10.2
 	go.etcd.io/bbolt v1.5.1
+	golang.org/x/time v0.16.0
 	lukechampine.com/blake3 v1.5.3
 )
 

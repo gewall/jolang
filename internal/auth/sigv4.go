@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gewall/jolang/internal/checksum"
 	"github.com/gewall/jolang/internal/meta"
 )
 
@@ -49,10 +50,15 @@ type keyLookup interface {
 type Identity struct {
 	AccessKeyID     string
 	CanCreateBucket bool
-	// PayloadHash is the hex SHA-256 of the body the client signed, or
-	// UnsignedPayload.
+	// PayloadHash is the hex SHA-256 of the body the client signed,
+	// UnsignedPayload, or one of the Streaming* modes.
 	PayloadHash string
+
+	stream *stream // set for aws-chunked bodies
 }
+
+// Streaming reports whether the body is aws-chunked encoded.
+func (id Identity) Streaming() bool { return id.stream != nil }
 
 // Verifier checks SigV4 signatures for one region.
 type Verifier struct {
@@ -121,12 +127,18 @@ func (v *Verifier) Verify(r *http.Request) (Identity, error) {
 
 	canonical := canonicalRequest(r, s)
 	stringToSign := Algorithm + "\n" + s.amzDate + "\n" + s.cred.scope() + "\n" + hexSHA256([]byte(canonical))
-	want := hmacSHA256(signingKey(secret, s.cred), stringToSign)
-	got, err := hex.DecodeString(s.signature)
-	if err != nil || !hmac.Equal(got, want) {
-		return Identity{}, ErrSignatureMismatch
+	sigKey := signingKey(secret, s.cred)
+	if err := checkSignature(sigKey, stringToSign, s.signature); err != nil {
+		return Identity{}, err
 	}
-	return Identity{AccessKeyID: key.ID, CanCreateBucket: key.CanCreateBucket, PayloadHash: s.payloadHash}, nil
+	id := Identity{AccessKeyID: key.ID, CanCreateBucket: key.CanCreateBucket, PayloadHash: s.payloadHash}
+	if strings.HasPrefix(s.payloadHash, "STREAMING-") {
+		id.stream = &stream{
+			mode: s.payloadHash, key: sigKey, amzDate: s.amzDate, scope: s.cred.scope(),
+			seed: s.signature, trailer: strings.ToLower(r.Header.Get("X-Amz-Trailer")),
+		}
+	}
+	return id, nil
 }
 
 func (v *Verifier) fromHeader(r *http.Request, authz string, q url.Values) (signed, error) {
@@ -154,6 +166,9 @@ func (v *Verifier) fromHeader(r *http.Request, authz string, q url.Values) (sign
 	if s.payloadHash == "" {
 		return signed{}, fmt.Errorf("%w: missing x-amz-content-sha256", ErrMalformed)
 	}
+	if err := checkStreaming(s.payloadHash, r.Header.Get("X-Amz-Trailer")); err != nil {
+		return signed{}, err
+	}
 	var err error
 	if s.cred, err = parseCredential(params["Credential"]); err != nil {
 		return signed{}, err
@@ -165,7 +180,7 @@ func (v *Verifier) fromHeader(r *http.Request, authz string, q url.Values) (sign
 	if d := v.now().Sub(t); d > MaxClockSkew || d < -MaxClockSkew {
 		return signed{}, ErrTimeSkewed
 	}
-	return s, checkPayloadHash(s.payloadHash)
+	return s, nil
 }
 
 func (v *Verifier) fromQuery(q url.Values) (signed, error) {
@@ -208,7 +223,31 @@ func (v *Verifier) fromQuery(q url.Values) (signed, error) {
 			s.query[k] = vals
 		}
 	}
+	if strings.HasPrefix(s.payloadHash, "STREAMING-") {
+		return signed{}, fmt.Errorf("%w: aws-chunked bodies cannot be presigned", ErrUnsupported)
+	}
 	return s, checkPayloadHash(s.payloadHash)
+}
+
+// checkStreaming validates the payload mode of a header-signed request and,
+// for trailer modes, the announced trailer.
+func checkStreaming(payloadHash, trailer string) error {
+	switch payloadHash {
+	case StreamingSigned:
+		if trailer != "" {
+			return fmt.Errorf("%w: x-amz-trailer requires a trailer payload mode", ErrMalformed)
+		}
+		return nil
+	case StreamingSignedTrailer, StreamingUnsignedTrailer:
+		if trailer == "" {
+			return nil
+		}
+		if _, ok := checksum.New(trailer); !ok {
+			return fmt.Errorf("%w: trailer %q", ErrUnsupported, trailer)
+		}
+		return nil
+	}
+	return checkPayloadHash(payloadHash)
 }
 
 func parseCredential(c string) (credential, error) {
@@ -241,7 +280,7 @@ func checkPayloadHash(p string) error {
 		return nil
 	}
 	if strings.HasPrefix(p, "STREAMING-") {
-		return fmt.Errorf("%w: %s (aws-chunked uploads arrive in phase 2)", ErrUnsupported, p)
+		return fmt.Errorf("%w: payload mode %s", ErrUnsupported, p)
 	}
 	if b, err := hex.DecodeString(p); err != nil || len(b) != sha256.Size {
 		return fmt.Errorf("%w: x-amz-content-sha256 must be a hex SHA-256 or UNSIGNED-PAYLOAD", ErrMalformed)

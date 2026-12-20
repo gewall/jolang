@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -61,8 +62,17 @@ var subresources = []string{
 
 // Resolve maps a path-style request (/bucket/key) to an S3 operation.
 // It never fails: anything it cannot map resolves to OpUnknown.
-func Resolve(r *http.Request) Route {
+func Resolve(r *http.Request) Route { return ResolveHost(r, "") }
+
+// ResolveHost is Resolve with virtual-host addressing: when the Host is
+// <bucket>.<rootDomain>, the bucket comes from the host and the whole path
+// is the key. Requests to rootDomain itself, or to any other host, are
+// path-style.
+func ResolveHost(r *http.Request, rootDomain string) Route {
 	bucket, key := splitPath(r.URL.Path)
+	if b, ok := hostBucket(r.Host, rootDomain); ok {
+		bucket, key = b, strings.TrimPrefix(r.URL.Path, "/")
+	}
 	rt := Route{Op: OpUnknown, Bucket: bucket, Key: key}
 	q := r.URL.Query()
 	switch {
@@ -85,6 +95,18 @@ func Resolve(r *http.Request) Route {
 func splitPath(p string) (bucket, key string) {
 	bucket, key, _ = strings.Cut(strings.TrimPrefix(p, "/"), "/")
 	return bucket, key
+}
+
+// hostBucket extracts the bucket from a virtual-host style Host header.
+func hostBucket(host, rootDomain string) (string, bool) {
+	if rootDomain == "" {
+		return "", false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	bucket, ok := strings.CutSuffix(strings.ToLower(host), "."+rootDomain)
+	return bucket, ok && bucket != ""
 }
 
 func hasSubresource(q url.Values) bool {

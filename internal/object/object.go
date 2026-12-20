@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5" // #nosec G501 -- S3 ETags are MD5 by specification, not a security control.
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -47,11 +48,26 @@ var (
 	ErrInvalidMaxKeys     = errors.New("max-keys must not be negative")
 )
 
-type metaStore interface {
+type objectStore interface {
 	GetObject(ctx context.Context, bucket, key string) (meta.Object, error)
 	PutObject(ctx context.Context, o meta.Object) error
 	DeleteObject(ctx context.Context, bucket, key string) error
 	ScanObjects(ctx context.Context, bucket, prefix, after string, fn meta.ScanFunc) error
+}
+
+type uploadStore interface {
+	CreateUpload(ctx context.Context, u meta.Upload) error
+	GetUpload(ctx context.Context, bucket, key, id string) (meta.Upload, error)
+	PutPart(ctx context.Context, bucket, key, id string, p meta.Part) error
+	ListParts(ctx context.Context, bucket, key, id string) ([]meta.Part, error)
+	CompleteUpload(ctx context.Context, id string, used []meta.PartRef, o meta.Object) error
+	AbortUpload(ctx context.Context, bucket, key, id string) error
+	ScanUploads(ctx context.Context, bucket, prefix string, fn func(meta.Upload) bool) error
+}
+
+type metaStore interface {
+	objectStore
+	uploadStore
 }
 
 type blockStore interface {
@@ -61,15 +77,20 @@ type blockStore interface {
 
 // Service implements the object operations.
 type Service struct {
-	meta      metaStore
-	blocks    blockStore
-	now       func() time.Time
-	blockSize int
+	meta        metaStore
+	blocks      blockStore
+	now         func() time.Time
+	rand        io.Reader
+	blockSize   int
+	minPartSize int64
 }
 
 // NewService returns a Service storing metadata in m and content in b.
 func NewService(m metaStore, b blockStore, now func() time.Time) *Service {
-	return &Service{meta: m, blocks: b, now: now, blockSize: block.DefaultSize}
+	return &Service{
+		meta: m, blocks: b, now: now, rand: rand.Reader,
+		blockSize: block.DefaultSize, minPartSize: MinPartSize,
+	}
 }
 
 // PutInput describes an upload.
@@ -103,32 +124,12 @@ func (s *Service) Put(ctx context.Context, in PutInput) (meta.Object, error) {
 		Bucket: in.Bucket, Key: in.Key, Size: in.Size,
 		Headers: in.Headers, UserMeta: in.UserMeta,
 	}
-	sum := md5.New() // #nosec G401 -- ETag, see import.
-	buf := make([]byte, min(int64(s.blockSize), max(in.Size, 1)))
-	for remaining := in.Size; remaining > 0; {
-		chunk := buf[:min(int64(len(buf)), remaining)]
-		if _, err := io.ReadFull(in.Body, chunk); err != nil {
-			return meta.Object{}, readError(err)
-		}
-		remaining -= int64(len(chunk))
-		sum.Write(chunk)
-		if in.Size <= inlineLimit {
-			obj.Inline = bytes.Clone(chunk)
-			continue
-		}
-		h := block.Sum(chunk)
-		if err := s.blocks.Put(ctx, h, chunk); err != nil {
-			return meta.Object{}, fmt.Errorf("store block: %w", err)
-		}
-		obj.Blocks = append(obj.Blocks, block.Ref{Hash: h, Size: int64(len(chunk))})
-	}
-	// Read to EOF: it proves the body is no longer than declared, and lets a
-	// verifying reader (payload signature) check the whole body.
-	if err := expectEOF(in.Body); err != nil {
+	c, err := s.writeContent(ctx, in.Body, in.Size, in.Size <= inlineLimit)
+	if err != nil {
 		return meta.Object{}, err
 	}
-
-	digest := sum.Sum(nil)
+	obj.Inline, obj.Blocks = c.inline, c.blocks
+	digest := c.md5
 	if in.ContentMD5 != nil && !bytes.Equal(in.ContentMD5, digest) {
 		return meta.Object{}, ErrBadDigest
 	}
@@ -138,6 +139,47 @@ func (s *Service) Put(ctx context.Context, in PutInput) (meta.Object, error) {
 		return meta.Object{}, err
 	}
 	return obj, nil
+}
+
+// content is what writeContent stored for a body.
+type content struct {
+	inline []byte      // the whole body, when inlined
+	blocks []block.Ref // otherwise, its blocks in order
+	md5    []byte
+}
+
+// writeContent reads exactly size bytes from body, stores them as blocks (or
+// keeps them inline when inline is true) and checks the body ends there.
+// Blocks are written and synced before this returns; the caller commits
+// metadata last.
+func (s *Service) writeContent(ctx context.Context, body io.Reader, size int64, inline bool) (content, error) {
+	var c content
+	sum := md5.New() // #nosec G401 -- ETag, see import.
+	buf := make([]byte, min(int64(s.blockSize), max(size, 1)))
+	for remaining := size; remaining > 0; {
+		chunk := buf[:min(int64(len(buf)), remaining)]
+		if _, err := io.ReadFull(body, chunk); err != nil {
+			return content{}, readError(err)
+		}
+		remaining -= int64(len(chunk))
+		sum.Write(chunk)
+		if inline {
+			c.inline = bytes.Clone(chunk)
+			continue
+		}
+		h := block.Sum(chunk)
+		if err := s.blocks.Put(ctx, h, chunk); err != nil {
+			return content{}, fmt.Errorf("store block: %w", err)
+		}
+		c.blocks = append(c.blocks, block.Ref{Hash: h, Size: int64(len(chunk))})
+	}
+	// Read to EOF: it proves the body is no longer than declared, and lets a
+	// verifying reader (payload signature, checksum) check the whole body.
+	if err := expectEOF(body); err != nil {
+		return content{}, err
+	}
+	c.md5 = sum.Sum(nil)
+	return c, nil
 }
 
 func readError(err error) error {
@@ -187,6 +229,7 @@ func userMetaSize(m map[string]string) int {
 type GetInput struct {
 	Bucket, Key string
 	Range       string // the raw Range header
+	PartNumber  int    // ?partNumber=N; 0 when absent
 	Cond        Conditions
 }
 
@@ -195,6 +238,8 @@ type GetOutput struct {
 	Object meta.Object
 	Range  *ByteRange    // nil when the whole object is returned
 	Body   io.ReadCloser // nil for Head
+	// PartsCount is the number of parts of a multipart object, 0 otherwise.
+	PartsCount int
 }
 
 // Head returns an object's metadata after evaluating preconditions and the
@@ -205,11 +250,19 @@ func (s *Service) Head(ctx context.Context, in GetInput) (GetOutput, error) {
 	if err != nil {
 		return GetOutput{}, err
 	}
-	out := GetOutput{Object: obj}
+	out := GetOutput{Object: obj, PartsCount: partsCount(obj)}
 	if err := in.Cond.evaluate(obj); err != nil {
 		return out, err
 	}
-	rng, err := parseRange(in.Range, obj.Size)
+	var rng *ByteRange
+	switch {
+	case in.PartNumber != 0 && in.Range != "":
+		return out, ErrRangeWithPart
+	case in.PartNumber != 0:
+		rng, err = partRange(obj, in.PartNumber)
+	default:
+		rng, err = parseRange(in.Range, obj.Size)
+	}
 	if err != nil {
 		return out, err
 	}

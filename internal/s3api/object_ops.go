@@ -25,23 +25,13 @@ func (a *api) putObject(c *call) error {
 		return err
 	}
 	h := c.r.Header
-	if err := rejectUnsupportedHeaders(h); err != nil {
-		return err
-	}
-	if c.r.ContentLength < 0 {
-		return ErrMissingContentLength
-	}
-	sum, err := contentMD5(h)
-	if err != nil {
-		return err
-	}
-	body, err := verifyChecksum(h, c.r.Body)
+	body, size, sum, err := uploadBody(c.r)
 	if err != nil {
 		return err
 	}
 	o, err := a.objects.Put(c.ctx(), object.PutInput{
 		Bucket: c.route.Bucket, Key: c.route.Key,
-		Body: body, Size: c.r.ContentLength, ContentMD5: sum,
+		Body: body, Size: size, ContentMD5: sum,
 		Headers: headersFrom(h), UserMeta: userMetaFrom(h),
 	})
 	if err != nil {
@@ -52,6 +42,37 @@ func (a *api) putObject(c *call) error {
 	return nil
 }
 
+// uploadBody prepares the body of a PutObject or UploadPart: it refuses
+// headers jolang cannot honour, and returns the body (wrapped to verify any
+// x-amz-checksum-* header), its size and the Content-MD5 digest.
+func uploadBody(r *http.Request) (io.Reader, int64, []byte, error) {
+	h := r.Header
+	if err := rejectUnsupportedHeaders(h); err != nil {
+		return nil, 0, nil, err
+	}
+	size := r.ContentLength
+	if isStreaming(h) {
+		// Content-Length counts the chunk framing; the object is this long.
+		n, err := strconv.ParseInt(h.Get("X-Amz-Decoded-Content-Length"), 10, 64)
+		if err != nil || n < 0 {
+			return nil, 0, nil, ErrMissingContentLength.WithMessage("aws-chunked uploads need x-amz-decoded-content-length.")
+		}
+		size = n
+	}
+	if size < 0 {
+		return nil, 0, nil, ErrMissingContentLength
+	}
+	sum, err := contentMD5(h)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	body, err := verifyChecksum(h, r.Body)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return body, size, sum, nil
+}
+
 func (a *api) getObject(c *call) error  { return a.readObject(c, a.objects.Get) }
 func (a *api) headObject(c *call) error { return a.readObject(c, a.objects.Head) }
 
@@ -59,10 +80,18 @@ func (a *api) readObject(c *call, read func(ctx context.Context, in object.GetIn
 	if _, err := a.buckets.Authorize(c.ctx(), c.caller, c.route.Bucket, meta.PermRead); err != nil {
 		return err
 	}
-	out, err := read(c.ctx(), object.GetInput{
+	in := object.GetInput{
 		Bucket: c.route.Bucket, Key: c.route.Key,
 		Range: c.r.Header.Get("Range"), Cond: conditionsFrom(c.r.Header),
-	})
+	}
+	if q := c.r.URL.Query(); q.Has("partNumber") {
+		n, err := partNumber(q)
+		if err != nil {
+			return err
+		}
+		in.PartNumber = n
+	}
+	out, err := read(c.ctx(), in)
 	if errors.Is(err, object.ErrNotModified) {
 		setValidators(c.w.Header(), out.Object)
 		c.w.WriteHeader(http.StatusNotModified)
@@ -74,6 +103,9 @@ func (a *api) readObject(c *call, read func(ctx context.Context, in object.GetIn
 
 	h := c.w.Header()
 	setObjectHeaders(h, out.Object)
+	if out.PartsCount > 0 {
+		h.Set("X-Amz-Mp-Parts-Count", strconv.Itoa(out.PartsCount))
+	}
 	status, length := http.StatusOK, out.Object.Size
 	if out.Range != nil {
 		status, length = http.StatusPartialContent, out.Range.Length()

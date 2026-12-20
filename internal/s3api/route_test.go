@@ -74,3 +74,36 @@ func TestResolve(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveHost_VirtualHostStyle(t *testing.T) {
+	const root = "s3.example.com"
+	tests := []struct {
+		name, method, host, target string
+		want                       Route
+	}{
+		{"object", "GET", "photos.s3.example.com", "/2026/a.jpg", Route{OpGetObject, "photos", "2026/a.jpg"}},
+		{"object behind a port", "PUT", "photos.s3.example.com:3900", "/a.jpg", Route{OpPutObject, "photos", "a.jpg"}},
+		{"upper-case host", "GET", "Photos.S3.Example.COM", "/a.jpg", Route{OpGetObject, "photos", "a.jpg"}},
+		{"bucket listing", "GET", "photos.s3.example.com", "/?list-type=2", Route{OpListObjectsV2, "photos", ""}},
+		{"bucket with dots", "HEAD", "my.photos.s3.example.com", "/", Route{OpHeadBucket, "my.photos", ""}},
+		{"key keeps its slashes", "GET", "photos.s3.example.com", "/a//b", Route{OpGetObject, "photos", "a//b"}},
+		{"root domain is path-style", "GET", "s3.example.com", "/photos/a.jpg", Route{OpGetObject, "photos", "a.jpg"}},
+		{"other host is path-style", "GET", "127.0.0.1:3900", "/photos/a.jpg", Route{OpGetObject, "photos", "a.jpg"}},
+		{"look-alike domain is path-style", "GET", "photos.evils3.example.com", "/photos/a.jpg", Route{OpGetObject, "photos", "a.jpg"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.target, http.NoBody)
+			r.Host = tt.host
+			if got := ResolveHost(r, root); got != tt.want {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+
+	r := httptest.NewRequest("GET", "/a.jpg", http.NoBody)
+	r.Host = "photos.s3.example.com"
+	if got := ResolveHost(r, ""); got.Bucket != "a.jpg" {
+		t.Fatalf("without a root domain, got %+v, want path-style", got)
+	}
+}

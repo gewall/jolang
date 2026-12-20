@@ -14,6 +14,9 @@ import (
 // Callers must read to EOF before acting on the content: the object service
 // commits an upload only after that.
 func (id Identity) VerifyBody(body io.Reader) io.Reader {
+	if id.stream != nil {
+		return newChunkedReader(body, id.stream)
+	}
 	if id.PayloadHash == UnsignedPayload {
 		return body
 	}

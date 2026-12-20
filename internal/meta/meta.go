@@ -17,6 +17,10 @@ var (
 	ErrObjectNotFound = errors.New("object not found")
 	ErrKeyNotFound    = errors.New("access key not found")
 	ErrKeyExists      = errors.New("access key already exists")
+	ErrUploadNotFound = errors.New("multipart upload not found")
+	// ErrPartChanged means a part named by CompleteUpload is gone or was
+	// uploaded again since the caller read it.
+	ErrPartChanged = errors.New("multipart part missing or changed")
 )
 
 // Permission is what an access key may do on a bucket. Values combine.
@@ -70,6 +74,34 @@ type Object struct {
 	UserMeta map[string]string `json:"user_meta,omitempty"`
 	Inline   []byte            `json:"inline,omitempty"`
 	Blocks   []block.Ref       `json:"blocks,omitempty"`
+	// PartSizes is set for objects assembled by a multipart upload, so a
+	// GET can address one part (?partNumber=N).
+	PartSizes []int64 `json:"part_sizes,omitempty"`
+}
+
+// Upload is a multipart upload in progress. Its ID sorts by initiation time.
+type Upload struct {
+	ID        string            `json:"id"`
+	Bucket    string            `json:"bucket"`
+	Key       string            `json:"key"`
+	Initiated time.Time         `json:"initiated"`
+	Headers   Headers           `json:"headers"`
+	UserMeta  map[string]string `json:"user_meta,omitempty"`
+}
+
+// Part is one uploaded part of a multipart upload.
+type Part struct {
+	Number   int         `json:"number"`
+	Size     int64       `json:"size"`
+	ETag     string      `json:"etag"`
+	Modified time.Time   `json:"modified"`
+	Blocks   []block.Ref `json:"blocks,omitempty"`
+}
+
+// PartRef names the version of a part that CompleteUpload assembles.
+type PartRef struct {
+	Number int
+	ETag   string
 }
 
 // Headers are the standard HTTP headers stored with an object and returned
