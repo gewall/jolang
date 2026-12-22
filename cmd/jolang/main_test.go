@@ -31,7 +31,7 @@ func writeConfig(t *testing.T, listen, adminListen string) string {
 		"master_key_file = '" + filepath.Join(root, "keys", "master.key") + "'\n" +
 		"[s3_api]\nlisten = '" + listen + "'\n" +
 		"[admin_api]\nlisten = '" + adminListen + "'\ntoken_sha256 = '" + adminapi.HashToken(testToken) + "'\n" +
-		"[limits]\nshutdown_timeout = '1s'\n"
+		"[limits]\nshutdown_timeout = '10s'\n"
 	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +74,9 @@ func startServer(t *testing.T, cfg string) (listeners, *bytes.Buffer) {
 		t.Fatalf("server did not start: %v", err)
 	}
 	t.Cleanup(func() {
+		// The transport may have dialed a spare connection that never carried
+		// a request; Shutdown waits up to 5s for those. Close them first.
+		http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("server stopped with %v", err)
