@@ -5,15 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gewall/jolang/internal/adminapi"
 	"github.com/gewall/jolang/internal/auth"
 	"github.com/gewall/jolang/internal/block/fsstore"
 	"github.com/gewall/jolang/internal/bucket"
@@ -21,7 +25,9 @@ import (
 	"github.com/gewall/jolang/internal/datadir"
 	"github.com/gewall/jolang/internal/keys"
 	"github.com/gewall/jolang/internal/logging"
+	"github.com/gewall/jolang/internal/maintenance"
 	"github.com/gewall/jolang/internal/meta/bboltstore"
+	"github.com/gewall/jolang/internal/metrics"
 	"github.com/gewall/jolang/internal/object"
 	"github.com/gewall/jolang/internal/ratelimit"
 	"github.com/gewall/jolang/internal/s3api"
@@ -37,9 +43,11 @@ type stack struct {
 	keys    *keys.Service
 	buckets *bucket.Service
 	objects *object.Service
+	maint   *maintenance.Scheduler
+	metrics *metrics.Metrics
 }
 
-func openStack(cfg config.Config) (*stack, error) {
+func openStack(cfg config.Config, logger *slog.Logger) (*stack, error) {
 	if err := datadir.Prepare(cfg.DataDir); err != nil {
 		return nil, err
 	}
@@ -60,35 +68,40 @@ func openStack(cfg config.Config) (*stack, error) {
 		return nil, errors.Join(err, db.Close())
 	}
 	now := time.Now
+	m := metrics.New(func(ctx context.Context) (metrics.Counts, error) {
+		st, err := db.Stats(ctx)
+		return metrics.Counts{
+			Buckets: st.Buckets, Keys: st.Keys, Objects: st.Objects,
+			Uploads: st.Uploads, Blocks: st.Blocks, GCQueue: st.GCQueue,
+		}, err
+	})
+	mc := cfg.Maintenance
+	maint := maintenance.NewService(db, blocks, db, maintenance.Config{
+		Grace:               mc.GCGrace.Duration,
+		ScrubBytesPerSecond: int64(mc.ScrubRateMiB) << 20,
+		SnapshotDir:         filepath.Join(cfg.DataDir, "snapshots"),
+		SnapshotKeep:        mc.SnapshotKeep,
+	}, logger, now)
 	return &stack{
 		meta:    db,
 		blocks:  blocks,
 		keys:    keys.NewService(db, box, now),
 		buckets: bucket.NewService(db, now),
 		objects: object.NewService(db, blocks, now),
+		maint: maintenance.NewScheduler(maint, maintenance.Schedule{
+			GC: mc.GCInterval.Duration, Sweep: mc.SweepInterval.Duration,
+			Scrub: mc.ScrubInterval.Duration, Snapshot: mc.SnapshotInterval.Duration,
+		}, m),
+		metrics: m,
 	}, nil
 }
 
 func (s *stack) Close() error { return s.meta.Close() }
 
-// withStack loads the configuration, opens the stack and runs fn.
-func withStack(configPath string, fn func(cfg config.Config, st *stack) error) (err error) {
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		return err
-	}
-	st, err := openStack(cfg)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, st.Close()) }()
-	return fn(cfg, st)
-}
-
 func newServerCmd(configPath *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "server",
-		Short: "Run the S3 API server",
+		Short: "Run the S3 API, the Admin API and background maintenance",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
@@ -98,9 +111,14 @@ func newServerCmd(configPath *string) *cobra.Command {
 	}
 }
 
-// runServer serves the S3 API until ctx is cancelled. onListen, when not nil,
-// is called with the bound address once the server accepts connections.
-func runServer(ctx context.Context, configPath string, logOut io.Writer, onListen func(net.Addr)) (err error) {
+// listeners are the addresses the server bound, reported to tests.
+type listeners struct {
+	S3, Admin net.Addr // Admin is nil when the Admin API is disabled
+}
+
+// runServer serves until ctx is cancelled. onListen, when not nil, is
+// called with the bound addresses once the server accepts connections.
+func runServer(ctx context.Context, configPath string, logOut io.Writer, onListen func(listeners)) (err error) {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
@@ -109,7 +127,7 @@ func runServer(ctx context.Context, configPath string, logOut io.Writer, onListe
 	if err != nil {
 		return err
 	}
-	st, err := openStack(cfg)
+	st, err := openStack(cfg, logger)
 	if err != nil {
 		return err
 	}
@@ -122,31 +140,79 @@ func runServer(ctx context.Context, configPath string, logOut io.Writer, onListe
 		logger.Warn("removed leftovers of interrupted uploads", "files", n)
 	}
 
-	handler := s3api.NewHandler(s3api.Options{
+	var lc net.ListenConfig
+	s3ln, err := lc.Listen(ctx, "tcp", cfg.S3API.Listen)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", cfg.S3API.Listen, err)
+	}
+	var adminln net.Listener
+	if cfg.AdminAPI.Listen != "" {
+		if adminln, err = lc.Listen(ctx, "tcp", cfg.AdminAPI.Listen); err != nil {
+			_ = s3ln.Close()
+			return fmt.Errorf("listen on %s: %w", cfg.AdminAPI.Listen, err)
+		}
+	}
+	if cfg.AdminAPI.TokenSHA256 == "" {
+		logger.Warn("admin API key and bucket management disabled: set admin_api.token_sha256 (see `jolang admin-token`)")
+	}
+
+	s3Handler := s3api.NewHandler(s3api.Options{
 		Logger:          logger,
 		Region:          cfg.Region,
 		RootDomain:      cfg.S3API.RootDomain,
 		RateLimit:       ratelimit.New(cfg.Limits.RequestsPerSecond, cfg.Limits.RequestsBurst, time.Now),
 		BodyIdleTimeout: cfg.Limits.BodyIdleTimeout.Duration,
+		Observer:        st.metrics,
 		Auth:            auth.NewVerifier(st.keys, cfg.Region, time.Now),
 		Buckets:         st.buckets,
 		Objects:         st.objects,
 	})
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", cfg.S3API.Listen)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", cfg.S3API.Listen, err)
+	adminHandler := adminapi.NewHandler(adminapi.Options{
+		TokenSHA256: cfg.AdminAPI.TokenSHA256,
+		Keys:        st.keys,
+		Buckets:     st.buckets,
+		Maintenance: st.maint,
+		Stats:       func(ctx context.Context) (any, error) { return st.meta.Stats(ctx) },
+		Metrics:     st.metrics.Handler(),
+		Version:     version,
+		Logger:      logger,
+	})
+
+	addrs := listeners{S3: s3ln.Addr()}
+	attrs := []any{"version", version, "s3_api", s3ln.Addr().String(), "region", cfg.Region, "data_dir", cfg.DataDir}
+	if adminln != nil {
+		addrs.Admin = adminln.Addr()
+		attrs = append(attrs, "admin_api", adminln.Addr().String())
 	}
-	logger.Info("jolang started",
-		"version", version,
-		"s3_api", ln.Addr().String(),
-		"region", cfg.Region,
-		"data_dir", cfg.DataDir,
-	)
+	logger.Info("jolang started", attrs...)
 	if onListen != nil {
-		onListen(ln.Addr())
+		onListen(addrs)
 	}
-	if err := server.New(handler, cfg.Limits, logger).Serve(ctx, ln); err != nil {
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	serve := func(name string, h http.Handler, ln net.Listener) {
+		wg.Go(func() {
+			if err := server.New(h, cfg.Limits, logger).Serve(ctx, ln); err != nil {
+				errs <- fmt.Errorf("%s: %w", name, err)
+				cancel() // one listener failing stops the whole server
+			}
+		})
+	}
+	serve("s3 api", s3Handler, s3ln)
+	if adminln != nil {
+		serve("admin api", adminHandler, adminln)
+	}
+	wg.Go(func() { st.maint.Run(ctx) })
+	wg.Wait()
+	close(errs)
+	var all []error
+	for e := range errs {
+		all = append(all, e)
+	}
+	if err := errors.Join(all...); err != nil {
 		return err
 	}
 	logger.Info("jolang stopped")

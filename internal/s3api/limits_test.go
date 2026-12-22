@@ -169,3 +169,52 @@ func TestIdleTimeout_Disabled(t *testing.T) {
 		t.Fatalf("status %d", rec.Code)
 	}
 }
+
+type recordedRequest struct {
+	op      string
+	status  int
+	in, out int64
+}
+
+type fakeObserver struct{ seen []recordedRequest }
+
+func (o *fakeObserver) ObserveRequest(op string, status int, _ time.Duration, in, out int64) {
+	o.seen = append(o.seen, recordedRequest{op, status, in, out})
+}
+
+func TestAccessLog_IsAnAuditTrail(t *testing.T) {
+	obs := &fakeObserver{}
+	hs := newHarness()
+	var logs strings.Builder
+	hs.h = NewHandler(Options{
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)), Region: "jolang", Observer: obs,
+		Auth: hs.auth, Buckets: hs.buckets, Objects: hs.objects,
+	})
+	hs.objects.del = func(string, string) error { return nil }
+
+	hs.do("DELETE", "/photos/a.txt", "")
+	hs.as("JKSTRANGER").do("DELETE", "/photos/b.txt", "")
+
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	if len(lines) != 2 ||
+		!strings.Contains(lines[0], "access_key=JKOWNER") || !strings.Contains(lines[0], "op=DeleteObject") || !strings.Contains(lines[0], "status=204") ||
+		!strings.Contains(lines[1], "access_key=JKSTRANGER") || !strings.Contains(lines[1], "status=403") {
+		t.Fatalf("audit lines:\n%s", logs.String())
+	}
+	if len(obs.seen) != 2 || obs.seen[0] != (recordedRequest{"DeleteObject", 204, 0, 0}) || obs.seen[1].status != 403 {
+		t.Fatalf("observer saw %+v", obs.seen)
+	}
+}
+
+func TestAccessLog_UnauthenticatedHasNoKey(t *testing.T) {
+	var logs strings.Builder
+	hs := newHarness()
+	hs.auth.err = auth.ErrMissing
+	hs.h = NewHandler(Options{Logger: slog.New(slog.NewTextHandler(&logs, nil)), Auth: hs.auth, Buckets: hs.buckets, Objects: hs.objects})
+
+	hs.do("GET", "/", "")
+
+	if !strings.Contains(logs.String(), "access_key=\"\"") && !strings.Contains(logs.String(), "access_key= ") {
+		t.Fatalf("log line %q should record an empty access key", logs.String())
+	}
+}

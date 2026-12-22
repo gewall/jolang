@@ -3,6 +3,7 @@ package bboltstore
 import (
 	"encoding/binary"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -139,5 +140,138 @@ func TestCorruptRecordIsReported(t *testing.T) {
 	}
 	if err := s.ScanObjects(ctx, "photos", "", "", func(meta.Object) (string, bool) { return "", false }); err == nil {
 		t.Error("ScanObjects decoded a corrupt record")
+	}
+}
+
+func TestSnapshot_IsAConsistentDatabase(t *testing.T) {
+	s := openStore(t, filepath.Join(t.TempDir(), "meta.db"))
+	ctx := t.Context()
+	if err := s.CreateBucket(ctx, meta.Bucket{Name: "photos"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutObject(ctx, meta.Object{Bucket: "photos", Key: "a"}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := filepath.Join(t.TempDir(), "snapshot.db")
+	f, err := os.Create(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.Snapshot(ctx, f)
+	if cerr := f.Close(); err != nil || cerr != nil || n == 0 {
+		t.Fatalf("Snapshot = (%d, %v, %v)", n, err, cerr)
+	}
+
+	restored := openStore(t, snap)
+	if _, err := restored.GetObject(ctx, "photos", "a"); err != nil {
+		t.Fatalf("object missing from the snapshot: %v", err)
+	}
+}
+
+func TestStats(t *testing.T) {
+	s := openStore(t, filepath.Join(t.TempDir(), "meta.db"))
+	ctx := t.Context()
+	if err := s.CreateBucket(ctx, meta.Bucket{Name: "photos"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateKey(ctx, meta.AccessKey{ID: "JKA"}); err != nil {
+		t.Fatal(err)
+	}
+	b := block.Ref{Hash: block.Sum([]byte("x")), Size: 1}
+	if err := s.PutObject(ctx, meta.Object{Bucket: "photos", Key: "a", Blocks: []block.Ref{b}}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := s.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st != (Stats{Buckets: 1, Keys: 1, Objects: 1, Blocks: 1}) {
+		t.Fatalf("Stats = %+v", st)
+	}
+}
+
+func TestScanRefs(t *testing.T) {
+	s := openStore(t, filepath.Join(t.TempDir(), "meta.db"))
+	ctx := t.Context()
+	if err := s.CreateBucket(ctx, meta.Bucket{Name: "photos"}); err != nil {
+		t.Fatal(err)
+	}
+	a, b := block.Ref{Hash: block.Sum([]byte("a")), Size: 1}, block.Ref{Hash: block.Sum([]byte("b")), Size: 1}
+	if err := s.PutObject(ctx, meta.Object{Bucket: "photos", Key: "k", Blocks: []block.Ref{a, a, b}}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := map[block.Hash]uint64{}
+	if err := s.ScanRefs(ctx, func(h block.Hash, n uint64) error { got[h] = n; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[a.Hash] != 2 || got[b.Hash] != 1 {
+		t.Fatalf("ScanRefs = %v", got)
+	}
+	stop := errors.New("stop")
+	if err := s.ScanRefs(ctx, func(block.Hash, uint64) error { return stop }); !errors.Is(err, stop) {
+		t.Fatalf("ScanRefs did not stop: %v", err)
+	}
+}
+
+func TestVerify(t *testing.T) {
+	good := filepath.Join(t.TempDir(), "meta.db")
+	s, err := Open(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(good); err != nil {
+		t.Fatalf("Verify(valid) = %v", err)
+	}
+
+	write := func(fn func(tx *bbolt.Tx) error) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "other.db")
+		db, err := bbolt.Open(p, 0o600, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(fn); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		return p
+	}
+	allBuckets := func(tx *bbolt.Tx) error {
+		for _, n := range [][]byte{bktMeta, bktKeys, bktBuckets, bktObjects, bktRefs} {
+			if _, err := tx.CreateBucket(n); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	tests := []struct {
+		name, path, want string
+	}{
+		{"not a database", func() string {
+			p := filepath.Join(t.TempDir(), "junk.db")
+			_ = os.WriteFile(p, []byte("not bbolt at all, just text padded out to a page"), 0o600)
+			return p
+		}(), "open"},
+		{"another application's bbolt file", write(func(tx *bbolt.Tx) error { _, err := tx.CreateBucket([]byte("x")); return err }), "not a jolang metadata database"},
+		{"no schema version", write(allBuckets), "no schema version"},
+		{"newer schema", write(func(tx *bbolt.Tx) error {
+			if err := allBuckets(tx); err != nil {
+				return err
+			}
+			return tx.Bucket(bktMeta).Put(keySchema, binary.BigEndian.AppendUint64(nil, SchemaVersion+1))
+		}), "newer"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := Verify(tt.path); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got %v, want an error containing %q", err, tt.want)
+			}
+		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"lukechampine.com/blake3"
 )
@@ -42,6 +43,13 @@ func (h *Hash) UnmarshalText(b []byte) error {
 		return fmt.Errorf("block hash: %w", err)
 	}
 	return nil
+}
+
+// Info describes one stored block.
+type Info struct {
+	Hash     Hash
+	Size     int64
+	Modified time.Time
 }
 
 // Ref points at one block of an object.

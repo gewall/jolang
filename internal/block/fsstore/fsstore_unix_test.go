@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gewall/jolang/internal/block"
 )
@@ -64,5 +65,15 @@ func TestPut_CannotRenameIntoBlockDirectory(t *testing.T) {
 func TestSyncDir_MissingDirectory(t *testing.T) {
 	if err := syncDir(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("syncDir of a missing directory succeeded")
+	}
+}
+
+func TestDelete_RemovalFails(t *testing.T) {
+	s, _ := newStore(t)
+	h := putAged(t, s, []byte("locked in"), 48*time.Hour)
+	lockDir(t, filepath.Dir(s.path(h)))
+
+	if _, _, err := s.Delete(t.Context(), h, time.Now()); err == nil {
+		t.Fatal("Delete succeeded in a read-only directory")
 	}
 }

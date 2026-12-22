@@ -104,6 +104,11 @@ func (s *Service) List(ctx context.Context, c Caller) ([]meta.Bucket, error) {
 	return visible, nil
 }
 
+// ListAll returns every bucket, for the operator.
+func (s *Service) ListAll(ctx context.Context) ([]meta.Bucket, error) {
+	return s.store.ListBuckets(ctx)
+}
+
 // Grant sets what accessKeyID may do on the bucket; 0 revokes all access.
 // It is an operator action and performs no caller check.
 func (s *Service) Grant(ctx context.Context, name, accessKeyID string, p meta.Permission) error {

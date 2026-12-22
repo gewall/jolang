@@ -67,8 +67,8 @@ func TestPut_ExistingBlockIsNotRewritten(t *testing.T) {
 		t.Fatalf("second Put: %v", err)
 	}
 	info2, _ := os.Stat(s.path(h))
-	if !info1.ModTime().Equal(info2.ModTime()) {
-		t.Fatal("existing block was rewritten")
+	if !os.SameFile(info1, info2) {
+		t.Fatal("existing block was replaced by a new file")
 	}
 }
 

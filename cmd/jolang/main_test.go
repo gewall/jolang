@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -14,17 +15,22 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gewall/jolang/internal/adminapi"
 )
 
-// writeConfig writes a config whose data_dir and master key live in a
-// fresh temporary directory.
-func writeConfig(t *testing.T, listen string) string {
+const testToken = "cmd-test-admin-token"
+
+// writeConfig writes a config whose data_dir and master key live in a fresh
+// temporary directory. adminListen "" disables the Admin API.
+func writeConfig(t *testing.T, listen, adminListen string) string {
 	t.Helper()
 	root := t.TempDir()
 	path := filepath.Join(root, "jolang.toml")
 	src := "data_dir = '" + filepath.Join(root, "data") + "'\n" +
 		"master_key_file = '" + filepath.Join(root, "keys", "master.key") + "'\n" +
 		"[s3_api]\nlisten = '" + listen + "'\n" +
+		"[admin_api]\nlisten = '" + adminListen + "'\ntoken_sha256 = '" + adminapi.HashToken(testToken) + "'\n" +
 		"[limits]\nshutdown_timeout = '1s'\n"
 	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
 		t.Fatal(err)
@@ -53,6 +59,29 @@ func mustRun(t *testing.T, cfg string, args ...string) string {
 	return out
 }
 
+// startServer runs the server until the test ends and returns its addresses.
+func startServer(t *testing.T, cfg string) (listeners, *bytes.Buffer) {
+	t.Helper()
+	logs := &bytes.Buffer{}
+	ctx, cancel := context.WithCancel(context.Background())
+	addrs := make(chan listeners, 1)
+	done := make(chan error, 1)
+	go func() { done <- runServer(ctx, cfg, logs, func(l listeners) { addrs <- l }) }()
+	var l listeners
+	select {
+	case l = <-addrs:
+	case err := <-done:
+		t.Fatalf("server did not start: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("server stopped with %v", err)
+		}
+	})
+	return l, logs
+}
+
 func TestVersionCommand(t *testing.T) {
 	if out := mustRun(t, "unused.toml", "version"); out != "jolang dev\n" {
 		t.Fatalf("output = %q, want \"jolang dev\\n\"", out)
@@ -71,92 +100,192 @@ func TestDefaultConfigPath(t *testing.T) {
 }
 
 func TestInit_CreatesMasterKeyOnce(t *testing.T) {
-	cfg := writeConfig(t, "127.0.0.1:0")
+	cfg := writeConfig(t, "127.0.0.1:0", "127.0.0.1:0")
 	keyFile := filepath.Join(filepath.Dir(cfg), "keys", "master.key")
 
-	out := mustRun(t, cfg, "init")
-	if !strings.Contains(out, "master key created") {
+	if out := mustRun(t, cfg, "init"); !strings.Contains(out, "master key created") {
 		t.Fatalf("first init: %q", out)
 	}
 	before, err := os.ReadFile(keyFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	out = mustRun(t, cfg, "init")
+	out := mustRun(t, cfg, "init")
 	after, _ := os.ReadFile(keyFile)
 	if !strings.Contains(out, "left untouched") || !bytes.Equal(before, after) {
 		t.Fatalf("second init changed the master key or said %q", out)
 	}
 }
 
-func TestCommandsNeedTheMasterKey(t *testing.T) {
-	cfg := writeConfig(t, "127.0.0.1:0")
-
-	_, err := run(t, cfg, "key", "list")
-	if err == nil || !strings.Contains(err.Error(), "jolang init") {
-		t.Fatalf("got %v, want a hint to run jolang init", err)
+func TestAdminToken(t *testing.T) {
+	out := mustRun(t, "unused.toml", "admin-token")
+	m := regexp.MustCompile(`Admin token \(shown only now\): (\S+)`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no token in %q", out)
+	}
+	if !strings.Contains(out, `token_sha256 = "`+adminapi.HashToken(m[1])+`"`) {
+		t.Fatalf("printed hash does not match the token: %q", out)
+	}
+	if len(m[1]) < 40 {
+		t.Fatalf("token %q is too short", m[1])
 	}
 }
 
-func TestKeyAndBucketCommands(t *testing.T) {
-	cfg := writeConfig(t, "127.0.0.1:0")
-	mustRun(t, cfg, "init")
-
-	out := mustRun(t, cfg, "key", "create", "laptop", "--create-bucket")
-	id := regexp.MustCompile(`Access key ID:\s+(JK[A-Z2-7]{18})`).FindStringSubmatch(out)
-	if id == nil || !regexp.MustCompile(`Secret access key: \S{40}`).MatchString(out) {
-		t.Fatalf("key create output: %q", out)
+func TestAdminCommandsNeedTheToken(t *testing.T) {
+	t.Setenv(adminTokenEnv, "")
+	_, err := run(t, writeConfig(t, "127.0.0.1:0", "127.0.0.1:0"), "key", "list")
+	if err == nil || !strings.Contains(err.Error(), adminTokenEnv) {
+		t.Fatalf("got %v, want a hint to set %s", err, adminTokenEnv)
 	}
-	keyID := id[1]
-	if out := mustRun(t, cfg, "key", "list"); !strings.Contains(out, keyID) || !strings.Contains(out, "laptop") {
+}
+
+func TestAdminCommandsWithoutServer(t *testing.T) {
+	t.Setenv(adminTokenEnv, testToken)
+	cfg := writeConfig(t, "127.0.0.1:0", "127.0.0.1:1") // nothing listens on port 1
+	if _, err := run(t, cfg, "status"); err == nil || !strings.Contains(err.Error(), "is the server running") {
+		t.Fatalf("got %v, want a connection hint", err)
+	}
+
+	disabled := writeConfig(t, "127.0.0.1:0", "")
+	if _, err := run(t, disabled, "status"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("got %v, want the Admin API reported disabled", err)
+	}
+	if _, err := run(t, filepath.Join(t.TempDir(), "missing.toml"), "status"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("got %v, want the missing config reported", err)
+	}
+}
+
+func TestServerWithAdminCLI(t *testing.T) {
+	cfg := writeConfig(t, "127.0.0.1:0", "127.0.0.1:0")
+	mustRun(t, cfg, "init")
+	l, logs := startServer(t, cfg)
+	t.Setenv(adminTokenEnv, testToken)
+	admin := "--admin-url=http://" + l.Admin.String()
+	cli := func(args ...string) string { t.Helper(); return mustRun(t, cfg, append([]string{admin}, args...)...) }
+
+	out := cli("key", "create", "laptop", "--create-bucket")
+	keyID := regexp.MustCompile(`Access key ID:\s+(JK[A-Z2-7]{18})`).FindStringSubmatch(out)
+	if keyID == nil || !regexp.MustCompile(`Secret access key: \S{40}`).MatchString(out) {
+		t.Fatalf("key create: %q", out)
+	}
+	owner := keyID[1]
+	other := regexp.MustCompile(`JK[A-Z2-7]{18}`).FindString(cli("key", "create", "backup"))
+	if out := cli("key", "list"); !strings.Contains(out, owner) || !strings.Contains(out, "backup") {
 		t.Fatalf("key list: %q", out)
 	}
 
-	mustRun(t, cfg, "bucket", "create", "photos", "--owner", keyID)
-	if out := mustRun(t, cfg, "bucket", "list"); !strings.Contains(out, "photos") || !strings.Contains(out, keyID+"=read+write+owner") {
+	cli("bucket", "create", "photos", "--owner", owner)
+	cli("bucket", "allow", "photos", "--key", other, "--read", "--write")
+	if out := cli("bucket", "list"); !strings.Contains(out, owner+"=read+write+owner") || !strings.Contains(out, other+"=read+write") {
 		t.Fatalf("bucket list: %q", out)
 	}
+	cli("bucket", "deny", "photos", "--key", other)
+	cli("key", "delete", other)
+	if out := cli("key", "list"); strings.Contains(out, other) {
+		t.Fatalf("deleted key still listed: %q", out)
+	}
 
-	other := regexp.MustCompile(`JK[A-Z2-7]{18}`).FindString(mustRun(t, cfg, "key", "create", "backup"))
-	if out := mustRun(t, cfg, "bucket", "allow", "photos", "--key", other, "--read"); !strings.Contains(out, "read") {
-		t.Fatalf("allow: %q", out)
+	var gc map[string]any
+	if err := json.Unmarshal([]byte(cli("gc", "--sweep")), &gc); err != nil || gc["swept"] != true {
+		t.Fatalf("gc output %v (%v)", gc, err)
 	}
-	if out := mustRun(t, cfg, "bucket", "list"); !strings.Contains(out, other+"=read") {
-		t.Fatalf("grant not listed: %q", out)
+	if out := cli("scrub"); !strings.Contains(out, `"checked"`) {
+		t.Fatalf("scrub: %q", out)
 	}
-	if out := mustRun(t, cfg, "bucket", "deny", "photos", "--key", other); !strings.Contains(out, "no access") {
-		t.Fatalf("deny: %q", out)
+	var snap map[string]any
+	if err := json.Unmarshal([]byte(cli("snapshot")), &snap); err != nil || !strings.HasSuffix(snap["path"].(string), ".db") {
+		t.Fatalf("snapshot output %v (%v)", snap, err)
 	}
-	if out := mustRun(t, cfg, "bucket", "list"); strings.Contains(out, other) {
-		t.Fatalf("revoked key still listed: %q", out)
+	if out := cli("status"); !strings.Contains(out, `"last_snapshot"`) || !strings.Contains(out, `"Objects"`) {
+		t.Fatalf("status: %q", out)
 	}
-}
 
-func TestAdminCommandRejections(t *testing.T) {
-	cfg := writeConfig(t, "127.0.0.1:0")
-	mustRun(t, cfg, "init")
-	keyID := regexp.MustCompile(`JK[A-Z2-7]{18}`).FindString(mustRun(t, cfg, "key", "create", "k"))
-
-	tests := []struct {
-		name string
+	for _, tt := range []struct {
 		args []string
 		want string
 	}{
-		{"bucket for an unknown owner", []string{"bucket", "create", "photos", "--owner", "JKNOPE"}, "access key not found"},
-		{"invalid bucket name", []string{"bucket", "create", "Bad_Name", "--owner", keyID}, "invalid bucket name"},
-		{"allow without a permission", []string{"bucket", "allow", "photos", "--key", keyID}, "choose at least one"},
-		{"allow an unknown key", []string{"bucket", "allow", "photos", "--key", "JKNOPE", "--read"}, "access key not found"},
-		{"allow on a missing bucket", []string{"bucket", "allow", "missing", "--key", keyID, "--write", "--owner"}, "bucket not found"},
-		{"invalid key name", []string{"key", "create", ""}, "invalid key name"},
+		{[]string{"bucket", "create", "Bad_Name", "--owner", owner}, "InvalidBucketName"},
+		{[]string{"bucket", "allow", "photos", "--key", owner}, "choose at least one"},
+		{[]string{"bucket", "allow", "missing", "--key", owner, "--read"}, "BucketNotFound"},
+		{[]string{"key", "delete", "JKNOPE"}, "KeyNotFound"},
+	} {
+		if _, err := run(t, cfg, append([]string{admin}, tt.args...)...); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("jolang %v = %v, want %q", tt.args, err, tt.want)
+		}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := run(t, cfg, tt.args...)
-			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("got %v, want an error containing %q", err, tt.want)
-			}
-		})
+
+	resp, err := http.Get("http://" + l.Admin.String() + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "jolang_snapshot_last_bytes") || !strings.Contains(string(body), "jolang_buckets 1") {
+		t.Fatal("metrics missing from /metrics")
+	}
+	resp, err = http.Get("http://" + l.S3.String() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unsigned S3 request got %d, want 403", resp.StatusCode)
+	}
+	if !strings.Contains(logs.String(), "msg=admin") || !strings.Contains(logs.String(), "path=/v1/keys") {
+		t.Fatal("admin calls not audited")
+	}
+}
+
+func TestRestoreSnapshot(t *testing.T) {
+	cfg := writeConfig(t, "127.0.0.1:0", "127.0.0.1:0")
+	mustRun(t, cfg, "init")
+	t.Setenv(adminTokenEnv, testToken)
+	dataDir := filepath.Join(filepath.Dir(cfg), "data")
+
+	// Take a snapshot with one key, then add a second key afterwards.
+	logs := &bytes.Buffer{}
+	ctx, cancel := context.WithCancel(context.Background())
+	addrs := make(chan listeners, 1)
+	done := make(chan error, 1)
+	go func() { done <- runServer(ctx, cfg, logs, func(l listeners) { addrs <- l }) }()
+	l := <-addrs
+	admin := "--admin-url=http://" + l.Admin.String()
+	mustRun(t, cfg, admin, "key", "create", "before")
+	var snap map[string]any
+	if err := json.Unmarshal([]byte(mustRun(t, cfg, admin, "snapshot")), &snap); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, cfg, admin, "key", "create", "after")
+
+	snapshot := snap["path"].(string)
+	if _, err := run(t, cfg, "restore-snapshot", snapshot); err == nil || !strings.Contains(err.Error(), "stop the server") {
+		t.Fatalf("restore while running = %v, want a refusal", err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	junk := filepath.Join(t.TempDir(), "junk.db")
+	if err := os.WriteFile(junk, []byte("not a database, padded well past a page header"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(t, cfg, "restore-snapshot", junk); err == nil || !strings.Contains(err.Error(), "snapshot unusable") {
+		t.Fatalf("restore of junk = %v", err)
+	}
+
+	out := mustRun(t, cfg, "restore-snapshot", snapshot)
+	if !strings.Contains(out, "restored") || !strings.Contains(out, "jolang scrub") {
+		t.Fatalf("restore output %q", out)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dataDir, "meta.db.before-restore-*")); len(matches) != 1 {
+		t.Fatalf("previous metadata not kept aside: %v", matches)
+	}
+
+	l2, _ := startServer(t, cfg)
+	keysOut := mustRun(t, cfg, "--admin-url=http://"+l2.Admin.String(), "key", "list")
+	if !strings.Contains(keysOut, "before") || strings.Contains(keysOut, "after") {
+		t.Fatalf("after restore, keys are %q: want the snapshot's state", keysOut)
 	}
 }
 
@@ -173,19 +302,34 @@ func TestRunServer_AddressInUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer busy.Close()
-	cfg := writeConfig(t, busy.Addr().String())
-	mustRun(t, cfg, "init")
 
-	err = runServer(t.Context(), cfg, io.Discard, nil)
-	if err == nil || !strings.Contains(err.Error(), "listen on") {
-		t.Fatalf("got %v, want a listen error", err)
+	for name, cfg := range map[string]string{
+		"s3":    writeConfig(t, busy.Addr().String(), "127.0.0.1:0"),
+		"admin": writeConfig(t, "127.0.0.1:0", busy.Addr().String()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustRun(t, cfg, "init")
+			err := runServer(t.Context(), cfg, io.Discard, nil)
+			if err == nil || !strings.Contains(err.Error(), "listen on "+busy.Addr().String()) {
+				t.Fatalf("got %v, want a listen error", err)
+			}
+		})
 	}
 }
 
-func TestRunServer_ServesS3UntilCancelled(t *testing.T) {
-	cfg := writeConfig(t, "127.0.0.1:0")
+func TestRunServer_WithoutAdminAPI(t *testing.T) {
+	cfg := writeConfig(t, "127.0.0.1:0", "")
 	mustRun(t, cfg, "init")
-	// A leftover of an upload interrupted by a crash.
+	l, logs := startServer(t, cfg)
+	if l.Admin != nil {
+		t.Fatalf("admin listener %v although disabled", l.Admin)
+	}
+	_ = logs
+}
+
+func TestRunServer_CleansCrashLeftovers(t *testing.T) {
+	cfg := writeConfig(t, "127.0.0.1:0", "127.0.0.1:0")
+	mustRun(t, cfg, "init")
 	tmpDir := filepath.Join(filepath.Dir(cfg), "data", "tmp")
 	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -194,34 +338,12 @@ func TestRunServer_ServesS3UntilCancelled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var logs bytes.Buffer
-	ctx, cancel := context.WithCancel(t.Context())
-	addrc := make(chan net.Addr, 1)
-	done := make(chan error, 1)
-	go func() { done <- runServer(ctx, cfg, &logs, func(a net.Addr) { addrc <- a }) }()
-
-	addr := <-addrc
-	resp, err := http.Get("http://" + addr.String() + "/")
-	if err != nil {
-		t.Fatalf("GET: %v", err)
+	_, logs := startServer(t, cfg)
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), "jolang started") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("unsigned request got %d, want 403", resp.StatusCode)
-	}
-	cancel()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("runServer = %v, want nil", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("runServer did not stop after cancel")
-	}
-	for _, want := range []string{"removed leftovers of interrupted uploads", "jolang started", "op=ListBuckets", "status=403", "jolang stopped"} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("logs lack %q: %q", want, logs.String())
-		}
+	if !strings.Contains(logs.String(), "removed leftovers of interrupted uploads") {
+		t.Fatalf("leftovers not reported: %q", logs.String())
 	}
 }

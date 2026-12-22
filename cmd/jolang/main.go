@@ -20,7 +20,7 @@ func main() {
 }
 
 func newRootCmd() *cobra.Command {
-	var configPath string
+	var configPath, adminURL string
 	root := &cobra.Command{
 		Use:          "jolang",
 		Short:        "jolang is an S3-compatible object storage server",
@@ -28,13 +28,18 @@ func newRootCmd() *cobra.Command {
 	}
 	root.PersistentFlags().StringVarP(&configPath, "config", "c", defaultConfigPath(),
 		"path to jolang.toml (default from $JOLANG_CONFIG)")
+	root.PersistentFlags().StringVar(&adminURL, "admin-url", "",
+		"Admin API URL (default http://<admin_api.listen> from the config)")
 	root.AddCommand(
 		newServerCmd(&configPath),
 		newInitCmd(&configPath),
-		newKeyCmd(&configPath),
-		newBucketCmd(&configPath),
+		newAdminTokenCmd(),
+		newKeyCmd(&configPath, &adminURL),
+		newBucketCmd(&configPath, &adminURL),
+		newRestoreCmd(&configPath),
 		newVersionCmd(),
 	)
+	root.AddCommand(newMaintenanceCmds(&configPath, &adminURL)...)
 	return root
 }
 

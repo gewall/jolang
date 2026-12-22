@@ -25,10 +25,38 @@ type Config struct {
 	// the key that opens it.
 	MasterKeyFile string `toml:"master_key_file"`
 	// Region is the region name clients sign requests for (SigV4 scope).
-	Region string `toml:"region"`
-	S3API  S3API  `toml:"s3_api"`
-	Limits Limits `toml:"limits"`
-	Log    Log    `toml:"log"`
+	Region      string      `toml:"region"`
+	S3API       S3API       `toml:"s3_api"`
+	AdminAPI    AdminAPI    `toml:"admin_api"`
+	Limits      Limits      `toml:"limits"`
+	Maintenance Maintenance `toml:"maintenance"`
+	Log         Log         `toml:"log"`
+}
+
+// AdminAPI configures the operator endpoint (keys, buckets, maintenance,
+// health, metrics).
+type AdminAPI struct {
+	// Listen is a host:port address; empty disables the Admin API.
+	Listen string `toml:"listen"`
+	// TokenSHA256 is the hex SHA-256 of the admin bearer token. The token
+	// itself is never stored. Empty disables the /v1 endpoints.
+	TokenSHA256 string `toml:"token_sha256"`
+}
+
+// MinGCGrace is the shortest allowed grace period. A block written by an
+// upload is unreferenced until the upload commits; the grace period must
+// outlast the slowest upload, or collection could delete its blocks.
+const MinGCGrace = time.Hour
+
+// Maintenance schedules background jobs. A zero interval disables a job.
+type Maintenance struct {
+	GCInterval       Duration `toml:"gc_interval"`
+	GCGrace          Duration `toml:"gc_grace"`
+	SweepInterval    Duration `toml:"sweep_interval"`
+	ScrubInterval    Duration `toml:"scrub_interval"`
+	ScrubRateMiB     int      `toml:"scrub_rate_mib"` // MiB/s; 0 means unlimited
+	SnapshotInterval Duration `toml:"snapshot_interval"`
+	SnapshotKeep     int      `toml:"snapshot_keep"`
 }
 
 // S3API configures the S3-compatible HTTP endpoint.
@@ -75,6 +103,7 @@ const (
 )
 
 var (
+	sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	regionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 	domainPattern = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
@@ -103,8 +132,18 @@ func (d Duration) MarshalText() ([]byte, error) {
 // It has no DataDir: that must always be chosen explicitly.
 func Default() Config {
 	return Config{
-		Region: "jolang",
-		S3API:  S3API{Listen: "127.0.0.1:3900"},
+		Region:   "jolang",
+		S3API:    S3API{Listen: "127.0.0.1:3900"},
+		AdminAPI: AdminAPI{Listen: "127.0.0.1:3903"},
+		Maintenance: Maintenance{
+			GCInterval:       Duration{time.Hour},
+			GCGrace:          Duration{24 * time.Hour},
+			SweepInterval:    Duration{24 * time.Hour},
+			ScrubInterval:    Duration{7 * 24 * time.Hour},
+			ScrubRateMiB:     50,
+			SnapshotInterval: Duration{24 * time.Hour},
+			SnapshotKeep:     7,
+		},
 		Limits: Limits{
 			ReadHeaderTimeout: Duration{10 * time.Second},
 			IdleTimeout:       Duration{120 * time.Second},
@@ -176,6 +215,17 @@ func (c Config) Validate() error {
 	if _, _, err := net.SplitHostPort(c.S3API.Listen); err != nil {
 		errs = append(errs, fmt.Errorf("s3_api.listen: %w", err))
 	}
+	if l := c.AdminAPI.Listen; l != "" {
+		if _, port, err := net.SplitHostPort(l); err != nil {
+			errs = append(errs, fmt.Errorf("admin_api.listen: %w", err))
+		} else if l == c.S3API.Listen && port != "0" { // port 0 picks a free port for each
+			errs = append(errs, errors.New("admin_api.listen must differ from s3_api.listen"))
+		}
+	}
+	if t := c.AdminAPI.TokenSHA256; t != "" && !sha256Pattern.MatchString(t) {
+		errs = append(errs, errors.New("admin_api.token_sha256 must be 64 lower-case hex characters (see `jolang admin-token`)"))
+	}
+	errs = append(errs, c.Maintenance.validate()...)
 	if d := c.S3API.RootDomain; d != "" && !domainPattern.MatchString(d) {
 		errs = append(errs, fmt.Errorf("s3_api.root_domain must be a lower-case host name without port, got %q", d))
 	}
@@ -188,6 +238,33 @@ func (c Config) Validate() error {
 func isWithin(path, dir string) bool {
 	rel, err := filepath.Rel(dir, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (m Maintenance) validate() []error {
+	var errs []error
+	for _, d := range []struct {
+		name string
+		v    Duration
+	}{
+		{"maintenance.gc_interval", m.GCInterval},
+		{"maintenance.sweep_interval", m.SweepInterval},
+		{"maintenance.scrub_interval", m.ScrubInterval},
+		{"maintenance.snapshot_interval", m.SnapshotInterval},
+	} {
+		if d.v.Duration < 0 {
+			errs = append(errs, fmt.Errorf("%s must not be negative (0 disables the job), got %s", d.name, d.v))
+		}
+	}
+	if m.GCGrace.Duration < MinGCGrace {
+		errs = append(errs, fmt.Errorf("maintenance.gc_grace must be at least %s, got %s", MinGCGrace, m.GCGrace))
+	}
+	if m.ScrubRateMiB < 0 {
+		errs = append(errs, fmt.Errorf("maintenance.scrub_rate_mib must not be negative, got %d", m.ScrubRateMiB))
+	}
+	if m.SnapshotKeep < 1 {
+		errs = append(errs, fmt.Errorf("maintenance.snapshot_keep must be at least 1, got %d", m.SnapshotKeep))
+	}
+	return errs
 }
 
 func (l Limits) validate() []error {

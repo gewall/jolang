@@ -279,3 +279,11 @@ func TestValidateName(t *testing.T) {
 		}
 	}
 }
+
+func TestListAll(t *testing.T) {
+	svc := NewService(newFakeStore(ownedBucket("photos"), meta.Bucket{Name: "private"}), now)
+	all, err := svc.ListAll(t.Context())
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ListAll = %v, %v", all, err)
+	}
+}

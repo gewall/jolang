@@ -44,6 +44,9 @@ type Store interface {
 
 	BlockRefs(ctx context.Context, h block.Hash) (uint64, error)
 	PendingGC(ctx context.Context) ([]block.Hash, error)
+	GCQueue(ctx context.Context, cutoff time.Time) ([]block.Hash, error)
+	ForgetGC(ctx context.Context, h block.Hash) error
+	DeleteKey(ctx context.Context, id string) error
 }
 
 // Run runs the contract against stores made by newStore, one per subtest.
@@ -60,6 +63,8 @@ func Run(t *testing.T, newStore func(t *testing.T) Store) {
 	t.Run("complete upload", func(t *testing.T) { testCompleteUpload(t, newStore(t)) })
 	t.Run("abort upload", func(t *testing.T) { testAbortUpload(t, newStore(t)) })
 	t.Run("scan uploads", func(t *testing.T) { testScanUploads(t, newStore(t)) })
+	t.Run("gc queue", func(t *testing.T) { testGCQueue(t, newStore(t)) })
+	t.Run("delete key", func(t *testing.T) { testDeleteKey(t, newStore(t)) })
 }
 
 var created = time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
@@ -582,5 +587,86 @@ func testScanUploads(t *testing.T, s Store) {
 	}
 	if got := scan("", 2); !slices.Equal(got, []string{"a@2", "b@1"}) {
 		t.Errorf("stopped scan = %v", got)
+	}
+}
+
+func testGCQueue(t *testing.T, s Store) {
+	ctx := t.Context()
+	mustCreateBucket(t, s, "photos")
+	a, b := ref("gc-a"), ref("gc-b")
+	if err := s.PutObject(ctx, obj("photos", "x", a, b)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteObject(ctx, "photos", "x"); err != nil {
+		t.Fatal(err)
+	}
+
+	past := time.Now().Add(-time.Hour)
+	if q, err := s.GCQueue(ctx, past); err != nil || len(q) != 0 {
+		t.Fatalf("queue before a cutoff in the past = %v, %v; want nothing yet", q, err)
+	}
+	future := time.Now().Add(time.Hour)
+	q, err := s.GCQueue(ctx, future)
+	if err != nil || len(q) != 2 {
+		t.Fatalf("queue = %v, %v; want both blocks", q, err)
+	}
+
+	// Referenced again: ForgetGC must not drop it, and it is no longer queued.
+	if err := s.PutObject(ctx, obj("photos", "y", a)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ForgetGC(ctx, a.Hash); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ForgetGC(ctx, b.Hash); err != nil {
+		t.Fatal(err)
+	}
+	if q, _ := s.GCQueue(ctx, future); len(q) != 0 {
+		t.Fatalf("queue after forgetting = %v, want empty", q)
+	}
+	if n := refCount(t, s, a); n != 1 {
+		t.Fatalf("ForgetGC changed a live block's references to %d", n)
+	}
+	if err := s.DeleteObject(ctx, "photos", "y"); err != nil {
+		t.Fatal(err)
+	}
+	if q, _ := s.GCQueue(ctx, future); !slices.Equal(q, []block.Hash{a.Hash}) {
+		t.Fatalf("queue = %v, want a again once unreferenced", q)
+	}
+}
+
+func testDeleteKey(t *testing.T, s Store) {
+	ctx := t.Context()
+	for _, id := range []string{"JKOWNER", "JKOTHER"} {
+		if err := s.CreateKey(ctx, meta.AccessKey{ID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustCreateBucket(t, s, "photos")
+	mustCreateBucket(t, s, "videos")
+	if err := s.UpdateBucket(ctx, "videos", func(b *meta.Bucket) error {
+		b.Grants["JKOTHER"] = meta.PermRead
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.DeleteKey(ctx, "JKOWNER"); err != nil {
+		t.Fatalf("DeleteKey: %v", err)
+	}
+	if _, err := s.GetKey(ctx, "JKOWNER"); !errors.Is(err, meta.ErrKeyNotFound) {
+		t.Fatalf("key still present: %v", err)
+	}
+	for _, name := range []string{"photos", "videos"} {
+		b, _ := s.GetBucket(ctx, name)
+		if _, ok := b.Grants["JKOWNER"]; ok {
+			t.Errorf("bucket %s still grants the deleted key", name)
+		}
+	}
+	if b, _ := s.GetBucket(ctx, "videos"); !b.Allows("JKOTHER", meta.PermRead) {
+		t.Error("another key's grant was removed")
+	}
+	if err := s.DeleteKey(ctx, "JKOWNER"); !errors.Is(err, meta.ErrKeyNotFound) {
+		t.Errorf("second DeleteKey = %v, want ErrKeyNotFound", err)
 	}
 }

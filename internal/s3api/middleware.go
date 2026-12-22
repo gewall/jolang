@@ -77,28 +77,58 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 // Unwrap lets http.ResponseController reach the underlying writer.
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// withAccessLog logs one line per request. It logs the path but never the
-// query string or headers: presigned URLs and Authorization carry signatures.
-func withAccessLog(logger *slog.Logger, now func() time.Time, resolve func(*http.Request) Route) middleware {
+// requestObserver receives one observation per request, for metrics.
+type requestObserver interface {
+	ObserveRequest(op string, status int, d time.Duration, bytesIn, bytesOut int64)
+}
+
+// requestInfo collects what inner layers learn about a request, for the
+// access log written by the outer layer.
+type requestInfo struct {
+	accessKey string
+}
+
+type requestInfoKey struct{}
+
+// setAccessKey records the authenticated access key for the access log.
+func setAccessKey(ctx context.Context, id string) {
+	if info, ok := ctx.Value(requestInfoKey{}).(*requestInfo); ok {
+		info.accessKey = id
+	}
+}
+
+// withAccessLog logs one line per request, which doubles as the audit log:
+// who (access key), what (operation, bucket and key), outcome (status).
+// It logs the path but never the query string or headers: presigned URLs
+// and Authorization carry signatures.
+func withAccessLog(logger *slog.Logger, now func() time.Time, resolve func(*http.Request) Route, observer requestObserver) middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := now()
+			info := &requestInfo{}
+			ctx := context.WithValue(r.Context(), requestInfoKey{}, info)
 			sw := &statusWriter{ResponseWriter: w}
-			next.ServeHTTP(sw, r)
+			next.ServeHTTP(sw, r.WithContext(ctx))
 			status := sw.status
 			if status == 0 {
 				status = http.StatusOK
 			}
-			logger.LogAttrs(r.Context(), slog.LevelInfo, "request",
-				slog.String("request_id", RequestID(r.Context())),
+			op := string(resolve(r).Op)
+			elapsed := now().Sub(start)
+			logger.LogAttrs(ctx, slog.LevelInfo, "request",
+				slog.String("request_id", RequestID(ctx)),
+				slog.String("access_key", info.accessKey),
 				slog.String("method", r.Method),
 				slog.String("path", r.URL.Path),
-				slog.String("op", string(resolve(r).Op)),
+				slog.String("op", op),
 				slog.Int("status", status),
 				slog.Int64("bytes", sw.bytes),
-				slog.Duration("duration", now().Sub(start)),
+				slog.Duration("duration", elapsed),
 				slog.String("remote", r.RemoteAddr),
 			)
+			if observer != nil {
+				observer.ObserveRequest(op, status, elapsed, max(r.ContentLength, 0), sw.bytes)
+			}
 		})
 	}
 }

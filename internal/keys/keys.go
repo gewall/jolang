@@ -33,6 +33,7 @@ type store interface {
 	CreateKey(ctx context.Context, k meta.AccessKey) error
 	GetKey(ctx context.Context, id string) (meta.AccessKey, error)
 	ListKeys(ctx context.Context) ([]meta.AccessKey, error)
+	DeleteKey(ctx context.Context, id string) error
 }
 
 type sealer interface {
@@ -105,6 +106,17 @@ func (s *Service) Lookup(ctx context.Context, id string) (meta.AccessKey, string
 		return meta.AccessKey{}, "", fmt.Errorf("open secret of %s: %w", id, err)
 	}
 	return k, string(secret), nil
+}
+
+// Get returns an access key, without opening its secret.
+func (s *Service) Get(ctx context.Context, id string) (meta.AccessKey, error) {
+	return s.store.GetKey(ctx, id)
+}
+
+// Delete removes an access key and every grant it holds. Requests signed
+// with it fail from then on.
+func (s *Service) Delete(ctx context.Context, id string) error {
+	return s.store.DeleteKey(ctx, id)
 }
 
 // List returns every access key, without secrets.

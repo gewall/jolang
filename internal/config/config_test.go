@@ -46,6 +46,19 @@ region = "id-jkt-1"
 listen = "0.0.0.0:9000"
 root_domain = "s3.example.com"
 
+[admin_api]
+listen = "127.0.0.1:9003"
+token_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[maintenance]
+gc_interval = "30m"
+gc_grace = "48h"
+sweep_interval = "0s"
+scrub_interval = "720h"
+scrub_rate_mib = 10
+snapshot_interval = "12h"
+snapshot_keep = 14
+
 [limits]
 read_header_timeout = "5s"
 idle_timeout = "1m"
@@ -69,6 +82,15 @@ format = "json"
 		MasterKeyFile: key,
 		Region:        "id-jkt-1",
 		S3API:         S3API{Listen: "0.0.0.0:9000", RootDomain: "s3.example.com"},
+		AdminAPI: AdminAPI{
+			Listen:      "127.0.0.1:9003",
+			TokenSHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		},
+		Maintenance: Maintenance{
+			GCInterval: Duration{30 * time.Minute}, GCGrace: Duration{48 * time.Hour},
+			ScrubInterval: Duration{720 * time.Hour}, ScrubRateMiB: 10,
+			SnapshotInterval: Duration{12 * time.Hour}, SnapshotKeep: 14,
+		},
 		Limits: Limits{
 			ReadHeaderTimeout: Duration{5 * time.Second},
 			IdleTimeout:       Duration{time.Minute},
@@ -112,6 +134,13 @@ func TestParse_RejectsInvalidConfig(t *testing.T) {
 		{"zero read header timeout", line + "[limits]\nread_header_timeout = \"0s\"", "limits.read_header_timeout must be greater than 0"},
 		{"negative idle timeout", line + "[limits]\nidle_timeout = \"-1s\"", "limits.idle_timeout must be greater than 0"},
 		{"zero shutdown timeout", line + "[limits]\nshutdown_timeout = \"0s\"", "limits.shutdown_timeout must be greater than 0"},
+		{"admin listen without port", line + "[admin_api]\nlisten = \"localhost\"", "admin_api.listen"},
+		{"admin on the S3 address", line + "[admin_api]\nlisten = \"127.0.0.1:3900\"", "must differ from s3_api.listen"},
+		{"token hash not hex", line + "[admin_api]\ntoken_sha256 = \"secret\"", "admin_api.token_sha256"},
+		{"negative gc interval", line + "[maintenance]\ngc_interval = \"-1h\"", "maintenance.gc_interval must not be negative"},
+		{"grace below the minimum", line + "[maintenance]\ngc_grace = \"10m\"", "maintenance.gc_grace must be at least 1h"},
+		{"negative scrub rate", line + "[maintenance]\nscrub_rate_mib = -1", "maintenance.scrub_rate_mib"},
+		{"no snapshots kept", line + "[maintenance]\nsnapshot_keep = 0", "maintenance.snapshot_keep"},
 		{"zero body idle timeout", line + "[limits]\nbody_idle_timeout = \"0s\"", "limits.body_idle_timeout must be greater than 0"},
 		{"negative request rate", line + "[limits]\nrequests_per_second = -1.0", "limits.requests_per_second must not be negative"},
 		{"zero burst", line + "[limits]\nrequests_burst = 0", "limits.requests_burst must be at least 1"},
@@ -206,5 +235,15 @@ func TestDuration_MarshalText(t *testing.T) {
 	b, err := Duration{90 * time.Second}.MarshalText()
 	if err != nil || string(b) != "1m30s" {
 		t.Fatalf("got (%q, %v), want (\"1m30s\", nil)", b, err)
+	}
+}
+
+func TestValidate_EphemeralPortsMayBeShared(t *testing.T) {
+	cfg := Default()
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.MasterKeyFile = filepath.Join(t.TempDir(), "master.key")
+	cfg.S3API.Listen, cfg.AdminAPI.Listen = "127.0.0.1:0", "127.0.0.1:0"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("port 0 for both listeners rejected: %v", err)
 	}
 }

@@ -3,6 +3,12 @@
 // A block becomes visible only through an atomic rename of a file that was
 // fully written and fsynced first, so a crash never leaves a partial block
 // under a valid name.
+//
+// Garbage collection and deduplication meet here. Put of a block that
+// already exists refreshes its modification time, and Delete removes a block
+// only if it was not touched since a cutoff, both under the same per-hash
+// lock. A block that an upload just reused therefore survives a collection
+// that raced with it, for as long as the grace period lasts.
 package fsstore
 
 import (
@@ -12,6 +18,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/gewall/jolang/internal/block"
 )
@@ -22,13 +30,15 @@ const dirMode = 0o700
 type Store struct {
 	blocks string
 	tmp    string
+	now    func() time.Time
+	locks  [256]sync.Mutex // striped by the first hash byte
 }
 
 var _ block.Store = (*Store)(nil)
 
 // New returns a Store rooted at dir, creating dir/blocks and dir/tmp.
 func New(dir string) (*Store, error) {
-	s := &Store{blocks: filepath.Join(dir, "blocks"), tmp: filepath.Join(dir, "tmp")}
+	s := &Store{blocks: filepath.Join(dir, "blocks"), tmp: filepath.Join(dir, "tmp"), now: time.Now}
 	for _, d := range []string{s.blocks, s.tmp} {
 		if err := os.MkdirAll(d, dirMode); err != nil {
 			return nil, fmt.Errorf("create %s: %w", d, err)
@@ -47,9 +57,19 @@ func (s *Store) Put(ctx context.Context, h block.Hash, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	lock := s.lock(h)
+	lock.Lock()
+	defer lock.Unlock()
+
 	final := s.path(h)
 	if _, err := os.Stat(final); err == nil {
-		return nil // content-addressed: same hash, same content.
+		// Content-addressed: same hash, same content. Touch it so a garbage
+		// collection in progress leaves it alone until our commit lands.
+		now := s.now()
+		if err := os.Chtimes(final, now, now); err != nil {
+			return fmt.Errorf("touch block %s: %w", h, err)
+		}
+		return nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("stat block %s: %w", h, err)
 	}
@@ -95,6 +115,83 @@ func (s *Store) Put(ctx context.Context, h block.Hash, data []byte) error {
 		return fmt.Errorf("sync block dir: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) lock(h block.Hash) *sync.Mutex { return &s.locks[h[0]] }
+
+// Delete removes block h if its file was last written or touched before
+// cutoff. It returns the bytes freed, and gone=true when no file is left
+// (deleted now, or already missing); gone=false means the file is too
+// recent and was kept. Callers check that nothing references h first.
+func (s *Store) Delete(ctx context.Context, h block.Hash, cutoff time.Time) (freed int64, gone bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	lock := s.lock(h)
+	lock.Lock()
+	defer lock.Unlock()
+
+	p := s.path(h)
+	info, err := os.Stat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, true, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("stat block %s: %w", h, err)
+	}
+	if !info.ModTime().Before(cutoff) {
+		return 0, false, nil
+	}
+	if err := os.Remove(p); err != nil {
+		return 0, false, fmt.Errorf("remove block %s: %w", h, err)
+	}
+	if err := syncDir(filepath.Dir(p)); err != nil {
+		return 0, false, fmt.Errorf("sync block dir: %w", err)
+	}
+	return info.Size(), true, nil
+}
+
+// Exists reports whether block h has a file.
+func (s *Store) Exists(ctx context.Context, h block.Hash) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	_, err := os.Stat(s.path(h))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat block %s: %w", h, err)
+	}
+	return true, nil
+}
+
+// Walk calls fn for every block file, in no particular order. Files whose
+// names are not block hashes are skipped. A non-nil error from fn stops it.
+func (s *Store) Walk(ctx context.Context, fn func(block.Info) error) error {
+	return filepath.WalkDir(s.blocks, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		var h block.Hash
+		if h.UnmarshalText([]byte(d.Name())) != nil {
+			return nil
+		}
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // deleted while walking
+		}
+		if err != nil {
+			return err
+		}
+		return fn(block.Info{Hash: h, Size: info.Size(), Modified: info.ModTime()})
+	})
 }
 
 // RemoveTemp deletes leftovers of writes interrupted by a crash. Call it

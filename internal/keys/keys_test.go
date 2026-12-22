@@ -41,6 +41,14 @@ func (f *fakeStore) GetKey(_ context.Context, id string) (meta.AccessKey, error)
 	return k, nil
 }
 
+func (f *fakeStore) DeleteKey(_ context.Context, id string) error {
+	if _, ok := f.keys[id]; !ok {
+		return meta.ErrKeyNotFound
+	}
+	delete(f.keys, id)
+	return nil
+}
+
 func (f *fakeStore) ListKeys(context.Context) ([]meta.AccessKey, error) {
 	var out []meta.AccessKey
 	for _, k := range f.keys {
@@ -190,5 +198,28 @@ func TestList(t *testing.T) {
 	all, err := svc.List(t.Context())
 	if err != nil || len(all) != 1 {
 		t.Fatalf("List = %v, %v; want one key", all, err)
+	}
+}
+
+func TestGetAndDelete(t *testing.T) {
+	st := newFakeStore()
+	svc := newService(st, fakeBox{})
+	creds, err := svc.Create(t.Context(), "laptop", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	k, err := svc.Get(t.Context(), creds.AccessKeyID)
+	if err != nil || k.Name != "laptop" {
+		t.Fatalf("Get = %+v, %v", k, err)
+	}
+	if err := svc.Delete(t.Context(), creds.AccessKeyID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, _, err := svc.Lookup(t.Context(), creds.AccessKeyID); !errors.Is(err, meta.ErrKeyNotFound) {
+		t.Fatalf("deleted key still authenticates: %v", err)
+	}
+	if err := svc.Delete(t.Context(), creds.AccessKeyID); !errors.Is(err, meta.ErrKeyNotFound) {
+		t.Fatalf("second Delete = %v", err)
 	}
 }

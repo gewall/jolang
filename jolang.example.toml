@@ -17,6 +17,21 @@ listen = "127.0.0.1:3900"
 # Optional: enables virtual-host style requests, e.g. photos.s3.example.com.
 # root_domain = "s3.example.com"
 
+[admin_api]
+# Keys, buckets, grants, maintenance, /health and /metrics. Keep it private.
+listen = "127.0.0.1:3903"
+# SHA-256 of the admin token, from `jolang admin-token`. Empty disables /v1.
+# token_sha256 = "..."
+
+[maintenance]
+gc_interval = "1h"         # collect blocks unreferenced for longer than gc_grace
+gc_grace = "24h"           # at least 1h: must outlast the slowest upload
+sweep_interval = "24h"     # also walk every block file for orphans
+scrub_interval = "168h"    # verify every block against its hash
+scrub_rate_mib = 50        # MiB/s while scrubbing; 0 means unlimited
+snapshot_interval = "24h"  # copy meta.db to data_dir/snapshots
+snapshot_keep = 7
+
 [limits]
 read_header_timeout = "10s"
 idle_timeout = "120s"

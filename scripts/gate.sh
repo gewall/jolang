@@ -5,8 +5,10 @@
 #      multipart upload; the download must hash identically.
 #   2. rclone syncs GATE_FILES (default 10000) small files, `rclone check`
 #      finds no difference, and a second sync copies nothing.
-#   3. The server's peak resident memory stays under GATE_MAX_RSS_MB
-#      (default 100) and it logs no errors.
+#   3. Through the Admin API: a scrub finds no damage, a snapshot is taken,
+#      and /metrics reports the traffic.
+#   4. The server's peak resident memory stays under GATE_MAX_RSS_MB
+#      (default 100), it logs no errors, and the audit trail is there.
 #
 # Needs: go, aws (CLI v2), rclone, curl.
 set -euo pipefail
@@ -15,7 +17,9 @@ size_gib="${GATE_SIZE_GIB:-5}"
 files="${GATE_FILES:-10000}"
 max_rss_mb="${GATE_MAX_RSS_MB:-100}"
 port="${GATE_PORT:-39100}"
+admin_port="$((port + 1))"
 endpoint="http://127.0.0.1:${port}"
+admin="http://127.0.0.1:${admin_port}"
 
 work="$(mktemp -d)"
 pid=""
@@ -28,20 +32,30 @@ step() { printf '\n== %s\n' "$*"; }
 
 step "build and start jolang"
 go build -o "$work/jolang" ./cmd/jolang
-cat > "$work/jolang.toml" <<EOF
+token_out="$("$work/jolang" admin-token)"
+JOLANG_ADMIN_TOKEN="$(sed -n 's/^Admin token (shown only now): //p' <<<"$token_out")"
+token_hash="$(sed -n 's/^ *token_sha256 = //p' <<<"$token_out")"
+export JOLANG_ADMIN_TOKEN
+cat > "$work/jolang.toml" <<CONFIG
 data_dir = '$work/data'
 master_key_file = '$work/keys/master.key'
 [s3_api]
 listen = '127.0.0.1:${port}'
-EOF
-"$work/jolang" -c "$work/jolang.toml" init >/dev/null
-creds="$("$work/jolang" -c "$work/jolang.toml" key create gate --create-bucket)"
+[admin_api]
+listen = '127.0.0.1:${admin_port}'
+token_sha256 = ${token_hash}
+[maintenance]
+scrub_rate_mib = 0
+CONFIG
+jolang() { "$work/jolang" -c "$work/jolang.toml" "$@"; }
+jolang init >/dev/null
+jolang server 2>"$work/server.log" &
+pid=$!
+for _ in $(seq 50); do curl -sf -o /dev/null "$admin/health" && break; sleep 0.2; done
+creds="$(jolang key create gate --create-bucket)"
 AWS_ACCESS_KEY_ID="$(sed -n 's/^Access key ID: *//p' <<<"$creds")"
 AWS_SECRET_ACCESS_KEY="$(sed -n 's/^Secret access key: *//p' <<<"$creds")"
 export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION=jolang
-"$work/jolang" -c "$work/jolang.toml" server 2>"$work/server.log" &
-pid=$!
-for _ in $(seq 50); do curl -s -o /dev/null "$endpoint/" && break; sleep 0.2; done
 aws() { command aws --endpoint-url "$endpoint" "$@"; }
 aws s3 mb s3://gate
 
@@ -80,13 +94,25 @@ copied="$(rclone sync "$work/tree" j:gate/tree --transfers 16 --checkers 16 -v 2
 [ "$copied" -eq 0 ] || { echo "FAIL: a second sync copied $copied files"; exit 1; }
 echo "second sync copied nothing"
 
-step "3. resources and logs"
+step "3. maintenance through the Admin API"
+start=$SECONDS
+jolang scrub
+echo "scrubbed in $((SECONDS - start))s, no damage"
+jolang snapshot
+metrics="$(curl -sf "$admin/metrics")"
+grep -q 'jolang_s3_requests_total{op="PutObject",status="2xx"}' <<<"$metrics" || { echo "FAIL: /metrics lacks request counts"; exit 1; }
+grep -q '^jolang_objects ' <<<"$metrics" || { echo "FAIL: /metrics lacks record counts"; exit 1; }
+echo "metrics: $(grep -c '^jolang_' <<<"$metrics") jolang series"
+
+step "4. resources and logs"
 rss_kb="$(awk '/^VmHWM/ {print $2}' "/proc/$pid/status")"
 echo "peak resident memory: $((rss_kb / 1024)) MB (limit ${max_rss_mb} MB)"
 [ "$((rss_kb / 1024))" -lt "$max_rss_mb" ] || { echo "FAIL: memory over the limit"; exit 1; }
 pending="$(aws s3api list-multipart-uploads --bucket gate --query 'length(Uploads || `[]`)' --output text)"
 [ "$pending" = "0" ] || { echo "FAIL: $pending multipart uploads left pending"; exit 1; }
 if grep -E 'level=ERROR' "$work/server.log"; then echo "FAIL: server logged errors"; exit 1; fi
+grep -q 'msg=admin method=POST path=/v1/keys status=201' "$work/server.log" || { echo "FAIL: admin action not audited"; exit 1; }
+grep -q "access_key=$AWS_ACCESS_KEY_ID" "$work/server.log" || { echo "FAIL: S3 requests not audited with their key"; exit 1; }
 
 kill -TERM "$pid"
 wait "$pid"

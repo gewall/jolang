@@ -64,6 +64,8 @@ type Options struct {
 	// BodyIdleTimeout cuts a request or response body that makes no
 	// progress for this long. Zero disables it.
 	BodyIdleTimeout time.Duration
+	// Observer, when set, receives one observation per request.
+	Observer requestObserver
 
 	Auth    authenticator
 	Buckets bucketService
@@ -162,7 +164,7 @@ func wrap(h http.Handler, opts Options) http.Handler {
 	opts = opts.withDefaults()
 	return chain(h,
 		withRequestID(opts.NewRequestID),
-		withAccessLog(opts.Logger, opts.Now, func(r *http.Request) Route { return ResolveHost(r, opts.RootDomain) }),
+		withAccessLog(opts.Logger, opts.Now, func(r *http.Request) Route { return ResolveHost(r, opts.RootDomain) }, opts.Observer),
 		withRecover(opts.Logger),
 		withIdleTimeouts(opts.BodyIdleTimeout),
 	)
@@ -180,6 +182,7 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
+	setAccessKey(r.Context(), id.AccessKeyID)
 	if a.limit != nil && !a.limit.Allow(id.AccessKeyID) {
 		writeError(w, r, ErrSlowDown)
 		return
