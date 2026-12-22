@@ -49,7 +49,9 @@ scrub_rate_mib = 0
 CONFIG
 jolang() { "$work/jolang" -c "$work/jolang.toml" "$@"; }
 jolang init >/dev/null
-jolang server 2>"$work/server.log" &
+# Start the binary itself, not the function: a backgrounded function runs in
+# a subshell, and $! would then be that shell instead of the server.
+"$work/jolang" -c "$work/jolang.toml" server 2>"$work/server.log" &
 pid=$!
 for _ in $(seq 50); do curl -sf -o /dev/null "$admin/health" && break; sleep 0.2; done
 creds="$(jolang key create gate --create-bucket)"
