@@ -33,6 +33,7 @@ import (
 	"github.com/gewall/jolang/internal/s3api"
 	"github.com/gewall/jolang/internal/secret"
 	"github.com/gewall/jolang/internal/server"
+	"github.com/gewall/jolang/internal/webui"
 )
 
 // stack is the wired application. This file is the composition root: the
@@ -111,9 +112,33 @@ func newServerCmd(configPath *string) *cobra.Command {
 	}
 }
 
+func newWebUI(cfg config.Config, st *stack, logger *slog.Logger) http.Handler {
+	s3URL := cfg.WebUI.S3URL
+	if s3URL == "" {
+		s3URL = "http://" + cfg.S3API.Listen
+	}
+	return webui.NewHandler(webui.Options{
+		TokenSHA256: cfg.AdminAPI.TokenSHA256,
+		Keys:        st.keys,
+		Buckets:     st.buckets,
+		Maintenance: st.maint,
+		Counts: func(ctx context.Context) (webui.Counts, error) {
+			c, err := st.meta.Stats(ctx)
+			return webui.Counts{
+				Buckets: c.Buckets, Keys: c.Keys, Objects: c.Objects,
+				Uploads: c.Uploads, Blocks: c.Blocks, GCQueue: c.GCQueue,
+			}, err
+		},
+		S3URL:   s3URL,
+		Region:  cfg.Region,
+		Version: version,
+		Logger:  logger,
+	})
+}
+
 // listeners are the addresses the server bound, reported to tests.
 type listeners struct {
-	S3, Admin net.Addr // Admin is nil when the Admin API is disabled
+	S3, Admin, UI net.Addr // Admin and UI are nil when disabled
 }
 
 // runServer serves until ctx is cancelled. onListen, when not nil, is
@@ -152,6 +177,16 @@ func runServer(ctx context.Context, configPath string, logOut io.Writer, onListe
 			return fmt.Errorf("listen on %s: %w", cfg.AdminAPI.Listen, err)
 		}
 	}
+	var uiln net.Listener
+	if cfg.WebUI.Listen != "" {
+		if uiln, err = lc.Listen(ctx, "tcp", cfg.WebUI.Listen); err != nil {
+			_ = s3ln.Close()
+			if adminln != nil {
+				_ = adminln.Close()
+			}
+			return fmt.Errorf("listen on %s: %w", cfg.WebUI.Listen, err)
+		}
+	}
 	if cfg.AdminAPI.TokenSHA256 == "" {
 		logger.Warn("admin API key and bucket management disabled: set admin_api.token_sha256 (see `jolang admin-token`)")
 	}
@@ -163,6 +198,7 @@ func runServer(ctx context.Context, configPath string, logOut io.Writer, onListe
 		RateLimit:       ratelimit.New(cfg.Limits.RequestsPerSecond, cfg.Limits.RequestsBurst, time.Now),
 		BodyIdleTimeout: cfg.Limits.BodyIdleTimeout.Duration,
 		Observer:        st.metrics,
+		SandboxObjects:  uiln != nil,
 		Auth:            auth.NewVerifier(st.keys, cfg.Region, time.Now),
 		Buckets:         st.buckets,
 		Objects:         st.objects,
@@ -184,6 +220,10 @@ func runServer(ctx context.Context, configPath string, logOut io.Writer, onListe
 		addrs.Admin = adminln.Addr()
 		attrs = append(attrs, "admin_api", adminln.Addr().String())
 	}
+	if uiln != nil {
+		addrs.UI = uiln.Addr()
+		attrs = append(attrs, "web_ui", uiln.Addr().String())
+	}
 	logger.Info("jolang started", attrs...)
 	if onListen != nil {
 		onListen(addrs)
@@ -192,7 +232,7 @@ func runServer(ctx context.Context, configPath string, logOut io.Writer, onListe
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
-	errs := make(chan error, 2)
+	errs := make(chan error, 3)
 	serve := func(name string, h http.Handler, ln net.Listener) {
 		wg.Go(func() {
 			if err := server.New(h, cfg.Limits, logger).Serve(ctx, ln); err != nil {
@@ -204,6 +244,9 @@ func runServer(ctx context.Context, configPath string, logOut io.Writer, onListe
 	serve("s3 api", s3Handler, s3ln)
 	if adminln != nil {
 		serve("admin api", adminHandler, adminln)
+	}
+	if uiln != nil {
+		serve("web ui", newWebUI(cfg, st, logger), uiln)
 	}
 	wg.Go(func() { st.maint.Run(ctx) })
 	wg.Wait()

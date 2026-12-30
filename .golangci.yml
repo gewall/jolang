@@ -33,6 +33,8 @@ linters:
               desc: services and domain must not import the S3 HTTP adapter
             - pkg: github.com/gewall/jolang/internal/adminapi
               desc: services and domain must not import the admin HTTP adapter
+            - pkg: github.com/gewall/jolang/internal/webui
+              desc: services and domain must not import the web UI
         domain:
           files:
             - "**/internal/meta/**"

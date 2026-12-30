@@ -23,6 +23,14 @@ listen = "127.0.0.1:3903"
 # SHA-256 of the admin token, from `jolang admin-token`. Empty disables /v1.
 # token_sha256 = "..."
 
+[web_ui]
+# Browser interface under /ui/, signed in to with the admin token. Off unless
+# set. While it is on, objects are served with "Content-Security-Policy:
+# sandbox", so a stored HTML file cannot act on the UI from the same domain.
+# listen = "127.0.0.1:3904"
+# Public S3 endpoint shown in client setup instructions.
+# s3_url = "https://s3.example.com"
+
 [maintenance]
 gc_interval = "1h"         # collect blocks unreferenced for longer than gc_grace
 gc_grace = "24h"           # at least 1h: must outlast the slowest upload

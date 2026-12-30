@@ -110,6 +110,7 @@ format = "json"
 func TestParse_RejectsInvalidConfig(t *testing.T) {
 	dir, _, line := baseTOML(t)
 	keyLine := "data_dir = '" + dir + "'\n"
+	token := "[admin_api]\ntoken_sha256 = \"" + strings.Repeat("a", 64) + "\"\n"
 
 	tests := []struct {
 		name    string
@@ -136,6 +137,10 @@ func TestParse_RejectsInvalidConfig(t *testing.T) {
 		{"zero shutdown timeout", line + "[limits]\nshutdown_timeout = \"0s\"", "limits.shutdown_timeout must be greater than 0"},
 		{"admin listen without port", line + "[admin_api]\nlisten = \"localhost\"", "admin_api.listen"},
 		{"admin on the S3 address", line + "[admin_api]\nlisten = \"127.0.0.1:3900\"", "must differ from s3_api.listen"},
+		{"web UI listen without port", line + token + "[web_ui]\nlisten = \"localhost\"", "web_ui.listen"},
+		{"web UI on the admin address", line + token + "[web_ui]\nlisten = \"127.0.0.1:3903\"", "web_ui.listen must differ"},
+		{"web UI without a token", line + "[web_ui]\nlisten = \"127.0.0.1:3904\"", "web_ui needs admin_api.token_sha256"},
+		{"web UI S3 URL without scheme", line + "[web_ui]\ns3_url = \"s3.example.com\"", "web_ui.s3_url"},
 		{"token hash not hex", line + "[admin_api]\ntoken_sha256 = \"secret\"", "admin_api.token_sha256"},
 		{"negative gc interval", line + "[maintenance]\ngc_interval = \"-1h\"", "maintenance.gc_interval must not be negative"},
 		{"grace below the minimum", line + "[maintenance]\ngc_grace = \"10m\"", "maintenance.gc_grace must be at least 1h"},

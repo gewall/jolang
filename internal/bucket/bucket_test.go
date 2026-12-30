@@ -287,3 +287,14 @@ func TestListAll(t *testing.T) {
 		t.Fatalf("ListAll = %v, %v", all, err)
 	}
 }
+
+func TestRemove_NeedsNoGrant(t *testing.T) {
+	st := newFakeStore(ownedBucket("photos"))
+	svc := NewService(st, now)
+	if err := svc.Remove(t.Context(), "photos"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if _, ok := st.buckets["photos"]; ok {
+		t.Fatal("bucket still there")
+	}
+}

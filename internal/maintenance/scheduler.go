@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -14,12 +15,29 @@ type Schedule struct {
 	Snapshot time.Duration
 }
 
-// Status is the last outcome of each job, for the Admin API.
+// Jobs that Trigger accepts.
+const (
+	JobGC       = "gc"
+	JobSweep    = "sweep" // garbage collection with a full walk for orphans
+	JobScrub    = "scrub"
+	JobSnapshot = "snapshot"
+)
+
+// Errors returned by Trigger.
+var (
+	ErrBusy       = errors.New("a maintenance job is already running")
+	ErrUnknownJob = errors.New("unknown maintenance job")
+)
+
+// Status is the last outcome of each job, for the Admin API and web UI. The
+// error fields describe the last failure until the same job succeeds.
 type Status struct {
 	LastGC       *GCReport       `json:"last_gc,omitempty"`
 	LastScrub    *ScrubReport    `json:"last_scrub,omitempty"`
 	LastSnapshot *SnapshotReport `json:"last_snapshot,omitempty"`
 	LastError    string          `json:"last_error,omitempty"`
+	LastErrorJob string          `json:"last_error_job,omitempty"`
+	LastErrorAt  *time.Time      `json:"last_error_at,omitempty"`
 	Running      string          `json:"running,omitempty"`
 }
 
@@ -38,20 +56,67 @@ type Scheduler struct {
 	observer Observer
 
 	run    sync.Mutex // held while a job runs: jobs never overlap
-	mu     sync.Mutex // guards status
+	mu     sync.Mutex // guards status and queued
 	status Status
+	queued string // triggered, not started yet
+
+	triggers chan string // holds at most the queued job
 }
 
 // NewScheduler returns a Scheduler. observer may be nil.
 func NewScheduler(svc *Service, schedule Schedule, observer Observer) *Scheduler {
-	return &Scheduler{svc: svc, schedule: schedule, observer: observer}
+	return &Scheduler{svc: svc, schedule: schedule, observer: observer, triggers: make(chan string, 1)}
 }
 
 // Status returns the last outcome of each job.
 func (s *Scheduler) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.status
+	st := s.status
+	if st.Running == "" {
+		st.Running = s.queued
+	}
+	return st
+}
+
+// Trigger starts a job in the background, executed by Run, and returns at
+// once. It fails with ErrBusy while another job runs or waits.
+func (s *Scheduler) Trigger(job string) error {
+	switch job {
+	case JobGC, JobSweep, JobScrub, JobSnapshot:
+	default:
+		return ErrUnknownJob
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status.Running != "" || s.queued != "" {
+		return ErrBusy
+	}
+	s.queued = job
+	s.triggers <- job // never blocks: queued was empty, so the buffer is too
+	return nil
+}
+
+func (s *Scheduler) runTriggered(ctx context.Context, job string) {
+	var err error
+	switch job {
+	case JobGC, JobSweep:
+		_, err = s.CollectGarbage(ctx, job == JobSweep)
+	case JobScrub:
+		_, err = s.Scrub(ctx)
+	case JobSnapshot:
+		_, err = s.Snapshot(ctx)
+	}
+	s.mu.Lock()
+	s.queued = ""
+	s.mu.Unlock()
+	s.logFailure(ctx, err)
+}
+
+func (s *Scheduler) logFailure(ctx context.Context, err error) {
+	if err != nil && ctx.Err() == nil {
+		s.svc.logger.Error("maintenance job failed", "error", err)
+	}
 }
 
 func (s *Scheduler) begin(job string) {
@@ -63,10 +128,15 @@ func (s *Scheduler) begin(job string) {
 
 func (s *Scheduler) end(err error, record func(*Status)) {
 	s.mu.Lock()
+	job := s.status.Running
 	s.status.Running = ""
 	if err != nil {
-		s.status.LastError = err.Error()
+		at := s.svc.now().UTC()
+		s.status.LastError, s.status.LastErrorJob, s.status.LastErrorAt = err.Error(), job, &at
 	} else {
+		if s.status.LastErrorJob == job {
+			s.status.LastError, s.status.LastErrorJob, s.status.LastErrorAt = "", "", nil
+		}
 		record(&s.status)
 	}
 	s.mu.Unlock()
@@ -106,7 +176,7 @@ func (s *Scheduler) Snapshot(ctx context.Context) (SnapshotReport, error) {
 	return r, err
 }
 
-// Run starts the scheduled jobs and returns when ctx is cancelled. Errors
+// Run executes scheduled and triggered jobs and returns when ctx is cancelled. Errors
 // are recorded in Status and logged; they do not stop the schedule.
 func (s *Scheduler) Run(ctx context.Context) {
 	type job struct {
@@ -120,6 +190,16 @@ func (s *Scheduler) Run(ctx context.Context) {
 		{s.schedule.Snapshot, func(ctx context.Context) error { _, err := s.Snapshot(ctx); return err }},
 	}
 	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case job := <-s.triggers:
+				s.runTriggered(ctx, job)
+			}
+		}
+	})
 	for _, j := range jobs {
 		if j.every <= 0 {
 			continue
@@ -132,9 +212,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case <-t.C:
-					if err := j.run(ctx); err != nil && ctx.Err() == nil {
-						s.svc.logger.Error("maintenance job failed", "error", err)
-					}
+					s.logFailure(ctx, j.run(ctx))
 				}
 			}
 		})

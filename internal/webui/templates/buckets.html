@@ -1,0 +1,25 @@
+{{define "content"}}
+<h1>Buckets</h1>
+{{if .Data.Buckets}}
+<div class="scroll"><table>
+<thead><tr><th scope="col">Name</th><th scope="col">Who has access</th><th scope="col">Created</th></tr></thead>
+<tbody>{{range .Data.Buckets}}
+<tr><th scope="row"><a href="/ui/buckets/{{.Name}}">{{.Name}}</a></th>
+<td>{{range $i, $a := .Access}}{{if $i}}, {{end}}{{$a.Key.Name}}{{else}}<span class="hint">No one</span>{{end}}</td>
+<td>{{time .CreatedAt}}</td></tr>{{end}}
+</tbody></table></div>
+{{else}}<p>There are no buckets yet.</p>{{end}}
+<section><h2>Create a bucket</h2>
+{{if .Data.Keys}}
+<form method="post" action="/ui/buckets" class="stack">
+  <label for="name">Name</label>
+  <input id="name" name="name" required minlength="3" maxlength="63" pattern="[a-z0-9][a-z0-9.\-]*[a-z0-9]" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="name-hint">
+  <p class="hint" id="name-hint">3 to 63 lowercase letters, digits, dots or hyphens.</p>
+  <label for="owner">Owner</label>
+  <select id="owner" name="owner" required>{{range .Data.Keys}}<option value="{{.ID}}">{{.Name}} ({{.ID}})</option>{{end}}</select>
+  <p class="hint">This access key gets full access. You can give other keys access afterwards.</p>
+  <button>Create bucket</button>
+</form>
+{{else}}<p>A bucket needs an access key that owns it. <a href="/ui/keys">Create an access key</a> first.</p>{{end}}
+</section>
+{{end}}

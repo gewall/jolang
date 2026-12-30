@@ -109,6 +109,12 @@ func (s *Service) ListAll(ctx context.Context) ([]meta.Bucket, error) {
 	return s.store.ListBuckets(ctx)
 }
 
+// Remove deletes an empty bucket. It is an operator action and performs no
+// caller check.
+func (s *Service) Remove(ctx context.Context, name string) error {
+	return s.store.DeleteBucket(ctx, name)
+}
+
 // Grant sets what accessKeyID may do on the bucket; 0 revokes all access.
 // It is an operator action and performs no caller check.
 func (s *Service) Grant(ctx context.Context, name, accessKeyID string, p meta.Permission) error {

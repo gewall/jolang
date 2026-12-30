@@ -1,0 +1,33 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"historyCacheSize":0,"selfRequestsOnly":true,"responseHandling":[{"code":"204","swap":false},{"code":"...","swap":true}]}'>
+<title>{{.Title}} – jolang</title>
+<link rel="icon" href="/ui/assets/icon.svg?v={{.Assets}}" type="image/svg+xml">
+<link rel="stylesheet" href="/ui/assets/style.css?v={{.Assets}}" nonce="{{.Nonce}}">
+<script src="/ui/assets/htmx.min.js?v={{.Assets}}" nonce="{{.Nonce}}" defer></script>
+</head>
+<body hx-boost="true">
+<a class="skip" href="#main" hx-boost="false">Skip to content</a>
+<header>
+  <a class="brand" href="/ui/"><img src="/ui/assets/icon.svg?v={{.Assets}}" alt="" width="32" height="32">jolang</a>
+  {{if .SignedIn}}
+  <nav aria-label="Main">
+    <a href="/ui/"{{if eq .Section "overview"}} aria-current="page"{{end}}>Overview</a>
+    <a href="/ui/buckets"{{if eq .Section "buckets"}} aria-current="page"{{end}}>Buckets</a>
+    <a href="/ui/keys"{{if eq .Section "keys"}} aria-current="page"{{end}}>Access keys</a>
+    <a href="/ui/maintenance"{{if eq .Section "maintenance"}} aria-current="page"{{end}}>Maintenance</a>
+  </nav>
+  <form method="post" action="/ui/logout"><button class="quiet">Sign out</button></form>
+  {{end}}
+</header>
+<main id="main" tabindex="-1">
+{{with .Notice}}<p class="notice" role="status">{{.}}</p>{{end}}
+{{template "content" .}}
+</main>
+{{if .SignedIn}}<footer>jolang {{.Version}}</footer>{{end}}
+</body>
+</html>
+{{end}}

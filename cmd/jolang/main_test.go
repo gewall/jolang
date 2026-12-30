@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -348,5 +350,43 @@ func TestRunServer_CleansCrashLeftovers(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "removed leftovers of interrupted uploads") {
 		t.Fatalf("leftovers not reported: %q", logs.String())
+	}
+}
+
+func TestRunServer_WebUI(t *testing.T) {
+	cfg := writeConfig(t, "127.0.0.1:0", "127.0.0.1:0")
+	f, err := os.OpenFile(cfg, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, werr := f.WriteString("[web_ui]\nlisten = '127.0.0.1:0'\n")
+	if err := errors.Join(werr, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, cfg, "init")
+	l, _ := startServer(t, cfg)
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &http.Client{Jar: jar}
+	resp, err := c.PostForm("http://"+l.UI.String()+"/ui/login", url.Values{"token": {testToken}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "Data not checked yet") {
+		t.Fatalf("overview after sign in: %d %s", resp.StatusCode, body)
+	}
+
+	resp, err = c.Get("http://" + l.S3.String() + "/bucket/evil.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.Header.Get("Content-Security-Policy") != "sandbox" {
+		t.Fatal("S3 responses are not sandboxed while the UI is on")
 	}
 }

@@ -1,0 +1,137 @@
+/* A jolang is an enamelled basin: white inside, cobalt rim. The rim is the
+   one bold element, and its colour carries the health of the data. */
+@font-face {
+  font-family: "Schibsted Grotesk";
+  src: url("schibsted-grotesk.woff2") format("woff2");
+  font-weight: 400 900;
+  font-display: swap;
+}
+:root {
+  color-scheme: light dark;
+  --ground: #eaf0f5;
+  --enamel: #ffffff;
+  --ink: #17213a;
+  --soft: #536079;
+  --line: #c6d1de;
+  --rim: #1d3b8b;
+  --on-rim: #ffffff;
+  --rust: #a8380f;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #101a33;
+    --enamel: #192647;
+    --ink: #edf2fa;
+    --soft: #a9b6d0;
+    --line: #35456d;
+    --rim: #a9c1ff;
+    --on-rim: #101a33;
+    --rust: #ff9c73;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 400 1rem/1.55 "Schibsted Grotesk", system-ui, sans-serif;
+}
+header, main, footer { max-width: 62rem; margin: 0 auto; padding: 0 1.5rem; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.75rem; padding-block: 1.25rem; }
+.brand { display: flex; align-items: center; gap: .6rem; font-size: 1.35rem; font-weight: 800; color: var(--ink); text-decoration: none; }
+nav { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; flex: 1; }
+nav a { color: var(--soft); text-decoration: none; padding: .35rem 0; border-bottom: 3px solid transparent; }
+nav a:hover { color: var(--ink); }
+nav a[aria-current] { color: var(--ink); font-weight: 650; border-color: var(--rim); }
+main { padding-block: 1.5rem 3rem; }
+main:focus { outline: none; }
+footer { color: var(--soft); font-size: .875rem; padding-bottom: 2rem; }
+h1 { font-size: 2rem; line-height: 1.15; font-weight: 800; letter-spacing: -.02em; margin: 0 0 1rem; overflow-wrap: anywhere; }
+h2 { font-size: 1.25rem; line-height: 1.3; font-weight: 700; margin: 0 0 .5rem; }
+h3 { font-size: 1rem; margin: 1.25rem 0 .4rem; }
+p { max-width: 65ch; margin: 0 0 1rem; }
+section { margin-top: 2.75rem; }
+a { color: var(--rim); text-underline-offset: .18em; }
+code, pre { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: .9em; overflow-wrap: anywhere; }
+pre { background: var(--enamel); border: 1px solid var(--line); padding: 1rem; border-radius: 6px; overflow-x: auto; }
+.hint { color: var(--soft); }
+.skip { position: absolute; left: -999px; }
+.skip:focus { left: 1rem; top: 1rem; background: var(--enamel); padding: .5rem 1rem; z-index: 1; }
+:focus-visible { outline: 3px solid var(--rim); outline-offset: 2px; border-radius: 3px; }
+
+.basin {
+  position: relative;
+  margin: 1.25rem .75rem 0;
+  padding: 3rem clamp(1.5rem, 8vw, 5.5rem) 3rem;
+  background: var(--enamel);
+  border-radius: 0 0 clamp(3rem, 14vw, 9rem) clamp(3rem, 14vw, 9rem);
+}
+.basin::before {
+  content: "";
+  position: absolute;
+  inset: 0 -.75rem auto;
+  height: 1rem;
+  border-radius: .5rem;
+  background: var(--rim);
+}
+.basin h1 { font-size: clamp(2rem, 6vw, 3.25rem); }
+.basin.damaged::before { background: var(--rust); }
+.basin.damaged h1 { color: var(--rust); }
+.basin dl { display: flex; flex-wrap: wrap; gap: 1rem 2.75rem; margin: 2rem 0 0; }
+.basin dl div { display: flex; flex-direction: column-reverse; }
+.basin dt { color: var(--soft); }
+.basin dd { margin: 0; font-size: 1.6rem; line-height: 1.2; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+.notice, .problem { max-width: none; padding: .75rem 1rem; background: var(--enamel); border-left: 5px solid var(--rim); }
+.problem { border-color: var(--rust); overflow-wrap: anywhere; }
+.result.bad { color: var(--rust); font-weight: 650; }
+
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: .7rem 1.25rem .7rem 0; border-bottom: 1px solid var(--line); vertical-align: middle; }
+thead th { color: var(--soft); font-weight: 500; white-space: nowrap; }
+tbody th { font-weight: 650; }
+td, tbody th { white-space: nowrap; }
+td form { margin: 0; }
+.num { font-variant-numeric: tabular-nums; }
+
+.stack { display: grid; gap: .4rem; max-width: 26rem; justify-items: start; }
+.stack label { font-weight: 600; }
+.stack .hint { margin: 0 0 .75rem; font-size: .925rem; }
+.stack button { margin-top: .5rem; }
+input:not([type="checkbox"]), select {
+  width: 100%; font: inherit; color: inherit; background: var(--enamel);
+  border: 1px solid var(--soft); border-radius: 6px; padding: .55rem .7rem;
+}
+input[type="checkbox"] { width: 1.1rem; height: 1.1rem; accent-color: var(--rim); margin: 0 .35rem 0 0; vertical-align: -.15rem; }
+.stack .check { font-weight: 400; }
+
+button, .button {
+  display: inline-block; font: inherit; font-weight: 650; cursor: pointer; text-decoration: none;
+  color: var(--on-rim); background: var(--rim); border: 2px solid var(--rim); border-radius: 999px; padding: .4rem 1.1rem;
+}
+button:hover, .button:hover { filter: brightness(1.15); }
+button:disabled { opacity: .5; cursor: default; filter: none; }
+.secondary { color: var(--rim); background: transparent; }
+.danger { color: var(--rust); background: transparent; border-color: var(--rust); }
+.quiet { color: var(--soft); background: none; border-color: transparent; font-weight: 400; padding-inline: 0; }
+.quiet:hover { color: var(--ink); }
+
+.grants { list-style: none; padding: 0; margin: 0; }
+.grants li { border-top: 1px solid var(--line); padding: 1rem 0; }
+fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.5rem; }
+legend { padding: 0; font-weight: 650; margin-bottom: .5rem; }
+legend code { font-weight: 400; color: var(--soft); margin-left: .5rem; }
+
+.creds div { margin-bottom: 1rem; }
+.creds dt { color: var(--soft); }
+.creds dd { margin: 0; font-size: 1.15rem; user-select: all; }
+.login { max-width: 26rem; margin: 6vh auto 0; }
+.login .hint { margin-top: 1.5rem; }
+@media (max-width: 40rem) {
+  header { justify-content: space-between; }
+  nav { order: 1; flex: 1 0 100%; gap: .25rem 1.1rem; font-size: .95rem; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .basin::before { transition: background-color .3s; }
+}

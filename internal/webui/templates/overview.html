@@ -1,0 +1,26 @@
+{{define "content"}}
+{{$d := .Data}}
+<section class="basin{{if $d.Damaged}} damaged{{end}}">
+  <h1>{{if $d.Damaged}}{{plural $d.Damaged "block is" "blocks are"}} damaged{{else if $d.Status.LastScrub}}All data is intact{{else}}Data not checked yet{{end}}</h1>
+  <p>{{if $d.Damaged}}Restore them from a backup, then scrub again. The server log names each block.
+  {{else if $d.Status.LastScrub}}Every block matched its hash when last read, {{time $d.Status.LastScrub.Started}}.
+  {{else}}No scrub has finished since the server started. A scrub reads every block and compares it with its hash.{{end}}
+  <a href="/ui/maintenance">{{if $d.Status.LastScrub}}See maintenance{{else}}Go to maintenance{{end}}</a></p>
+  <dl>
+    <div><dt>Objects</dt><dd>{{$d.Counts.Objects}}</dd></div>
+    <div><dt>Buckets</dt><dd>{{$d.Counts.Buckets}}</dd></div>
+    <div><dt>Access keys</dt><dd>{{$d.Counts.Keys}}</dd></div>
+    <div><dt>Unfinished uploads</dt><dd>{{$d.Counts.Uploads}}</dd></div>
+  </dl>
+</section>
+{{if $d.Status.LastError}}<p class="problem" role="alert">The last {{$d.Status.LastErrorJob}} job failed{{with $d.Status.LastErrorAt}} on {{time .}}{{end}}: {{$d.Status.LastError}}</p>{{end}}
+{{if not $d.Counts.Keys}}
+<section><h2>Connect your first client</h2>
+<p>Every S3 client needs an access key. Create one, then use it with the AWS CLI, rclone or an SDK.</p>
+<p><a class="button" href="/ui/keys">Create an access key</a></p></section>
+{{else if not $d.Counts.Buckets}}
+<section><h2>Create your first bucket</h2>
+<p>Objects live in buckets. You decide which access keys can use each one.</p>
+<p><a class="button" href="/ui/buckets">Create a bucket</a></p></section>
+{{end}}
+{{end}}

@@ -12,6 +12,7 @@ JOLANG_IMAGE=$1
 JOLANG_CONTAINER=jolang-smoke
 JOLANG_S3_PORT=39200
 JOLANG_ADMIN_PORT=39203
+JOLANG_UI_PORT=39204
 ENV
 cleanup() {
   status=$?
@@ -31,6 +32,7 @@ same() { aws s3 cp --quiet s3://smoke/big back && cmp big back; }
 
 bash setup.sh
 bash setup.sh # rerunning must not replace the token or the master key
+sudo sed -i 's/^# \(\[web_ui\]\|listen = \)/\1/' config/jolang.toml
 docker compose up -d
 wait_healthy
 
@@ -45,7 +47,9 @@ aws s3 cp --quiet big s3://smoke/big
 same
 admin scrub
 snapshot="$(admin snapshot | sed -n 's/^ *"path": "\(.*\)",*$/\1/p')"
-echo "ok: upload, download, scrub, snapshot"
+jar="$(. ./admin.env && curl -s -c - -o /dev/null --data-urlencode "token=$JOLANG_ADMIN_TOKEN" http://127.0.0.1:39204/ui/login)"
+grep -q "All data is intact" <<<"$(curl -s -b - http://127.0.0.1:39204/ui/ <<<"$jar")" || { echo "FAIL: web UI"; exit 1; }
+echo "ok: upload, download, scrub, snapshot, web UI"
 
 aws s3 rm --quiet s3://smoke/big
 docker compose stop

@@ -301,3 +301,12 @@ func TestToS3Error_CoversEveryDomainError(t *testing.T) {
 		t.Error("detail errors should carry the domain message")
 	}
 }
+
+func TestSandboxObjects(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		rec := serve(NewHandler(Options{SandboxObjects: on}), "GET", "/bucket/page.html")
+		if got := rec.Header().Get("Content-Security-Policy") == "sandbox"; got != on {
+			t.Errorf("SandboxObjects=%v: sandboxed=%v", on, got)
+		}
+	}
+}

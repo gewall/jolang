@@ -12,6 +12,6 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}"
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /jolang /usr/local/bin/jolang
 ENV JOLANG_CONFIG=/etc/jolang/jolang.toml
-EXPOSE 3900 3903
+EXPOSE 3900 3903 3904
 ENTRYPOINT ["/usr/local/bin/jolang"]
 CMD ["server"]

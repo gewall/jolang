@@ -500,3 +500,73 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	return s.w.Write(p)
 }
+
+func TestScheduler_Trigger(t *testing.T) {
+	obs := &recordingObserver{}
+	refs := newFakeRefs()
+	svc := newService(refs, newFakeBlocks(), Config{SnapshotDir: t.TempDir(), SnapshotKeep: 1})
+	sched := NewScheduler(svc, Schedule{}, obs)
+
+	if err := sched.Trigger("format-disk"); !errors.Is(err, ErrUnknownJob) {
+		t.Fatalf("unknown job = %v", err)
+	}
+	// Run has not started: the job waits, is visible, and blocks others.
+	if err := sched.Trigger(JobScrub); err != nil {
+		t.Fatal(err)
+	}
+	if got := sched.Status().Running; got != JobScrub {
+		t.Fatalf("Running = %q, want the queued job", got)
+	}
+	if err := sched.Trigger(JobGC); !errors.Is(err, ErrBusy) {
+		t.Fatalf("second trigger = %v, want ErrBusy", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { sched.Run(ctx); close(done) }()
+	idle := func() {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for sched.Status().Running != "" {
+			if time.Now().After(deadline) {
+				t.Fatal("job did not finish")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	idle()
+	for _, job := range []string{JobSweep, JobSnapshot, JobGC} {
+		if err := sched.Trigger(job); err != nil {
+			t.Fatalf("Trigger(%s): %v", job, err)
+		}
+		idle()
+	}
+	cancel()
+	<-done
+	if obs.gc != 2 || obs.scrubs != 1 || obs.snapshots != 1 {
+		t.Fatalf("observer saw %+v", obs)
+	}
+}
+
+func TestScheduler_ErrorClearsWhenTheSameJobSucceeds(t *testing.T) {
+	refs := newFakeRefs()
+	sched := NewScheduler(newService(refs, newFakeBlocks(), Config{SnapshotDir: t.TempDir(), SnapshotKeep: 1}), Schedule{}, nil)
+	refs.err = errors.New("metadata unavailable")
+	_, _ = sched.CollectGarbage(t.Context(), false)
+	if st := sched.Status(); st.LastErrorJob != JobGC || st.LastErrorAt == nil {
+		t.Fatalf("status = %+v", st)
+	}
+	refs.err = nil
+	if _, err := sched.Snapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if sched.Status().LastError == "" {
+		t.Fatal("another job's success hid the failure")
+	}
+	if _, err := sched.CollectGarbage(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if st := sched.Status(); st.LastError != "" || st.LastErrorAt != nil {
+		t.Fatalf("error not cleared: %+v", st)
+	}
+}

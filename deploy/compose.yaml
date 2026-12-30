@@ -8,6 +8,7 @@ services:
     ports:
       - "127.0.0.1:${JOLANG_S3_PORT:-3900}:3900"
       - "127.0.0.1:${JOLANG_ADMIN_PORT:-3903}:3903"
+      - "127.0.0.1:${JOLANG_UI_PORT:-3904}:3904" # when [web_ui] is on
     volumes:
       - ./config:/etc/jolang:ro
       - ./data:/var/lib/jolang

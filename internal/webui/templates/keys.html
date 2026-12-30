@@ -1,0 +1,19 @@
+{{define "content"}}
+<h1>Access keys</h1>
+{{if .Data}}
+<div class="scroll"><table>
+<thead><tr><th scope="col">Name</th><th scope="col">Access key ID</th><th scope="col">Buckets</th><th scope="col">Can create buckets</th><th scope="col">Created</th><td></td></tr></thead>
+<tbody>{{range .Data}}
+<tr><th scope="row">{{.Name}}</th><td><code>{{.ID}}</code></td><td class="num">{{.Buckets}}</td><td>{{if .CanCreateBucket}}Yes{{else}}No{{end}}</td><td>{{time .CreatedAt}}</td>
+<td><form method="post" action="/ui/keys/{{.ID}}/delete" hx-confirm="Delete the key {{.Name}}? Clients using it stop working at once, and it loses access to {{plural .Buckets "bucket" "buckets"}}. This cannot be undone."><button class="danger" aria-label="Delete key {{.Name}}">Delete</button></form></td></tr>{{end}}
+</tbody></table></div>
+{{else}}<p>There are no access keys yet. S3 clients cannot connect without one.</p>{{end}}
+<section><h2>Create an access key</h2>
+<form method="post" action="/ui/keys" class="stack">
+  <label for="name">Name</label>
+  <input id="name" name="name" required maxlength="64" autocomplete="off" aria-describedby="name-hint">
+  <p class="hint" id="name-hint">Name it after the client that will use it, such as “laptop” or “backup-job”.</p>
+  <label class="check"><input type="checkbox" name="create_bucket" value="1"> Allow it to create buckets</label>
+  <button>Create key</button>
+</form></section>
+{{end}}

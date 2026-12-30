@@ -66,6 +66,10 @@ type Options struct {
 	BodyIdleTimeout time.Duration
 	// Observer, when set, receives one observation per request.
 	Observer requestObserver
+	// SandboxObjects makes browsers treat every response as an isolated,
+	// script-less document. Needed when the web UI shares the domain: a
+	// stored HTML file would otherwise run with the operator's session.
+	SandboxObjects bool
 
 	Auth    authenticator
 	Buckets bucketService
@@ -167,6 +171,7 @@ func wrap(h http.Handler, opts Options) http.Handler {
 		withAccessLog(opts.Logger, opts.Now, func(r *http.Request) Route { return ResolveHost(r, opts.RootDomain) }, opts.Observer),
 		withRecover(opts.Logger),
 		withIdleTimeouts(opts.BodyIdleTimeout),
+		withSandbox(opts.SandboxObjects),
 	)
 }
 

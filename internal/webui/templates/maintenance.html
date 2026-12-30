@@ -1,0 +1,25 @@
+{{define "content"}}
+<h1>Maintenance</h1>
+<p>These jobs also run on a schedule. Results are kept until the server restarts.</p>
+{{template "status" .}}
+{{end}}
+
+{{define "status"}}
+{{$s := .Data}}
+<div id="status"{{if $s.Running}} hx-get="/ui/status" hx-trigger="every 2s" hx-swap="outerHTML" hx-boost="false"{{end}}>
+{{if $s.Running}}<p class="notice" role="status">Running: {{$s.Running}}. This page updates by itself.</p>{{end}}
+{{if $s.LastError}}<p class="problem" role="alert">The last {{$s.LastErrorJob}} job failed{{with $s.LastErrorAt}} on {{time .}}{{end}}: {{$s.LastError}}</p>{{end}}
+<section class="job"><h2>Scrub</h2>
+<p>Reads every block and compares it with its hash, to find damage on disk.</p>
+{{with $s.LastScrub}}<p class="result{{if not .Healthy}} bad{{end}}">{{if .Healthy}}No damage in {{plural .Checked "block" "blocks"}} ({{bytes .Bytes}}).{{else}}{{len .Corrupt}} corrupt and {{len .Missing}} missing out of {{plural .Checked "block" "blocks"}}. Restore them from a backup.{{end}} Checked {{time .Started}}.</p>{{else}}<p class="hint">Not run since the server started.</p>{{end}}
+<form method="post" action="/ui/maintenance/scrub" hx-boost="true"><button class="secondary"{{if $s.Running}} disabled{{end}}>Scrub now</button></form></section>
+<section class="job"><h2>Free up space</h2>
+<p>Removes data that no object uses any more, once the grace period has passed.</p>
+{{with $s.LastGC}}<p class="result">Removed {{plural .Deleted "block" "blocks"}} and freed {{bytes .FreedBytes}}.{{if .Kept}} {{plural .Kept "block is" "blocks are"}} still in the grace period.{{end}} Ran {{time .Started}}.</p>{{else}}<p class="hint">Not run since the server started.</p>{{end}}
+<form method="post" action="/ui/maintenance/sweep" hx-boost="true"><button class="secondary"{{if $s.Running}} disabled{{end}}>Free up space now</button></form></section>
+<section class="job"><h2>Snapshot</h2>
+<p>Saves a copy of the metadata on this server. Copy it elsewhere for a real backup.</p>
+{{with $s.LastSnapshot}}<p class="result">Saved <code>{{base .Path}}</code> ({{bytes .Bytes}}), {{time .Taken}}.</p>{{else}}<p class="hint">Not run since the server started.</p>{{end}}
+<form method="post" action="/ui/maintenance/snapshot" hx-boost="true"><button class="secondary"{{if $s.Running}} disabled{{end}}>Take a snapshot now</button></form></section>
+</div>
+{{end}}

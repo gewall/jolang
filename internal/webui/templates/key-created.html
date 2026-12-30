@@ -1,0 +1,31 @@
+{{define "content"}}
+{{$d := .Data}}
+<h1>Key {{$d.Name}} created</h1>
+<p class="notice" role="status">Copy the secret now. It is shown only this once and cannot be recovered.</p>
+<dl class="creds">
+  <div><dt>Access key ID</dt><dd><code>{{$d.Creds.AccessKeyID}}</code></dd></div>
+  <div><dt>Secret access key</dt><dd><code>{{$d.Creds.SecretAccessKey}}</code></dd></div>
+</dl>
+<section><h2>Set up a client</h2>
+<h3>AWS CLI</h3>
+<pre tabindex="0"># ~/.aws/config
+[profile jolang]
+region = {{$d.Region}}
+endpoint_url = {{$d.S3URL}}
+
+# ~/.aws/credentials
+[jolang]
+aws_access_key_id = {{$d.Creds.AccessKeyID}}
+aws_secret_access_key = {{$d.Creds.SecretAccessKey}}</pre>
+<h3>rclone</h3>
+<pre tabindex="0">[jolang]
+type = s3
+provider = Other
+access_key_id = {{$d.Creds.AccessKeyID}}
+secret_access_key = {{$d.Creds.SecretAccessKey}}
+region = {{$d.Region}}
+endpoint = {{$d.S3URL}}
+force_path_style = true</pre>
+</section>
+<p><a class="button" href="/ui/keys">I have saved the secret</a></p>
+{{end}}

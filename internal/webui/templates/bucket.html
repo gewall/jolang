@@ -1,0 +1,25 @@
+{{define "content"}}
+{{$b := .Data.Bucket}}
+<p><a href="/ui/buckets">All buckets</a></p>
+<h1>{{$b.Name}}</h1>
+<p class="hint">Created {{time $b.CreatedAt}}</p>
+<section><h2>Access</h2>
+{{if .Data.Access}}
+<p>A key without a tick has no access to this bucket.</p>
+<ul class="grants">{{range .Data.Access}}
+<li><form method="post" action="/ui/buckets/{{$b.Name}}/grants">
+  <input type="hidden" name="key" value="{{.Key.ID}}">
+  <fieldset><legend>{{.Key.Name}} <code>{{.Key.ID}}</code></legend>
+  <label><input type="checkbox" name="read" value="1"{{if .Read}} checked{{end}}> Read and list</label>
+  <label><input type="checkbox" name="write" value="1"{{if .Write}} checked{{end}}> Upload and delete</label>
+  <label><input type="checkbox" name="owner" value="1"{{if .Owner}} checked{{end}}> Delete the bucket</label>
+  <button class="secondary" aria-label="Save access for {{.Key.Name}}">Save</button></fieldset>
+</form></li>{{end}}
+</ul>
+{{else}}<p>There are no access keys. <a href="/ui/keys">Create one</a> to use this bucket.</p>{{end}}
+</section>
+<section><h2>Delete this bucket</h2>
+<p>Only an empty bucket can be deleted.</p>
+<form method="post" action="/ui/buckets/{{$b.Name}}/delete" hx-confirm="Delete the bucket {{$b.Name}}?"><button class="danger">Delete bucket</button></form>
+</section>
+{{end}}

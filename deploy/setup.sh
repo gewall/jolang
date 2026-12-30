@@ -29,6 +29,11 @@ listen = "0.0.0.0:3900"
 [admin_api]
 listen = "0.0.0.0:3903"
 token_sha256 = ${hash}
+
+# Browser interface at /ui/ on port 3904. Uncomment to turn it on.
+# [web_ui]
+# listen = "0.0.0.0:3904"
+# s3_url = "https://s3.example.com"
 CONFIG
   echo "config created; admin token saved to $PWD/admin.env"
 fi

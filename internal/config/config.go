@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -28,6 +29,7 @@ type Config struct {
 	Region      string      `toml:"region"`
 	S3API       S3API       `toml:"s3_api"`
 	AdminAPI    AdminAPI    `toml:"admin_api"`
+	WebUI       WebUI       `toml:"web_ui"`
 	Limits      Limits      `toml:"limits"`
 	Maintenance Maintenance `toml:"maintenance"`
 	Log         Log         `toml:"log"`
@@ -41,6 +43,16 @@ type AdminAPI struct {
 	// TokenSHA256 is the hex SHA-256 of the admin bearer token. The token
 	// itself is never stored. Empty disables the /v1 endpoints.
 	TokenSHA256 string `toml:"token_sha256"`
+}
+
+// WebUI configures the browser interface for the operator, served under
+// /ui/. Signing in takes the admin token.
+type WebUI struct {
+	// Listen is a host:port address; empty (the default) disables the UI.
+	Listen string `toml:"listen"`
+	// S3URL is the public S3 endpoint shown in client setup instructions.
+	// Empty means http://<s3_api.listen>.
+	S3URL string `toml:"s3_url"`
 }
 
 // MinGCGrace is the shortest allowed grace period. A block written by an
@@ -225,6 +237,7 @@ func (c Config) Validate() error {
 	if t := c.AdminAPI.TokenSHA256; t != "" && !sha256Pattern.MatchString(t) {
 		errs = append(errs, errors.New("admin_api.token_sha256 must be 64 lower-case hex characters (see `jolang admin-token`)"))
 	}
+	errs = append(errs, c.validateWebUI()...)
 	errs = append(errs, c.Maintenance.validate()...)
 	if d := c.S3API.RootDomain; d != "" && !domainPattern.MatchString(d) {
 		errs = append(errs, fmt.Errorf("s3_api.root_domain must be a lower-case host name without port, got %q", d))
@@ -232,6 +245,26 @@ func (c Config) Validate() error {
 	errs = append(errs, c.Limits.validate()...)
 	errs = append(errs, c.Log.validate()...)
 	return errors.Join(errs...)
+}
+
+func (c Config) validateWebUI() []error {
+	var errs []error
+	if l := c.WebUI.Listen; l != "" {
+		if _, port, err := net.SplitHostPort(l); err != nil {
+			errs = append(errs, fmt.Errorf("web_ui.listen: %w", err))
+		} else if port != "0" && (l == c.S3API.Listen || l == c.AdminAPI.Listen) {
+			errs = append(errs, errors.New("web_ui.listen must differ from s3_api.listen and admin_api.listen"))
+		}
+		if c.AdminAPI.TokenSHA256 == "" {
+			errs = append(errs, errors.New("web_ui needs admin_api.token_sha256 (see `jolang admin-token`)"))
+		}
+	}
+	if s := c.WebUI.S3URL; s != "" {
+		if u, err := url.Parse(s); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("web_ui.s3_url must be an http(s) URL, got %q", s))
+		}
+	}
+	return errs
 }
 
 // isWithin reports whether path is dir or lies below it.

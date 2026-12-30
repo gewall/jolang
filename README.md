@@ -35,7 +35,10 @@ Security and durability come before features:
 | 3 | Admin API, garbage collection, scrub, snapshots, audit log, Prometheus metrics | done |
 | 4 | Hardening: crash testing, long fuzzing, off-site backups, v1.0 | next |
 
-After v1.0: web UI, multi-node cluster, static website hosting and CORS,
+The web UI covers buckets, keys, grants and maintenance; browsing, uploading
+and downloading files in it comes next.
+
+After v1.0: multi-node cluster, static website hosting and CORS,
 lifecycle rules, encryption at rest, object tagging.
 
 ## Features
@@ -79,6 +82,7 @@ server-side encryption, tagging, object lock. Requests for them get a clean
 
 **Operations**
 
+- **Web UI** (optional) for buckets, access keys, grants and maintenance.
 - **Admin API** on its own port, protected by a bearer token. The server
   stores only the token's SHA-256.
 - **Background maintenance:**
@@ -279,6 +283,30 @@ deleted while a client could still be writing an object that needs it.
 Set an interval to `0` to turn that job off. To run a job right away, use the
 matching command (`jolang gc`, `jolang scrub`, `jolang snapshot`).
 
+### Web UI
+
+The web UI manages buckets, access keys, grants and maintenance from a
+browser. It is off by default. To turn it on:
+
+```toml
+[web_ui]
+listen = "127.0.0.1:3904"
+s3_url = "https://s3.example.com"   # shown in client setup instructions
+```
+
+Open `http://127.0.0.1:3904/ui/` and sign in with the admin token. On a remote
+server, reach it through an SSH tunnel (`ssh -L 3904:127.0.0.1:3904 user@vps`),
+or [publish it through nginx](#publishing-the-web-ui).
+
+- **Sessions** end after an hour without activity, after 12 hours, or when
+  the server restarts.
+- **Wrong tokens:** an address is blocked for 10 minutes after 10 of them.
+- **Audit:** sign-ins and changes are logged as `msg="web ui"` lines.
+- **Stored files:** while the UI is on, S3 responses carry
+  `Content-Security-Policy: sandbox`, so a stored HTML file cannot act with
+  your session. S3 clients are unaffected, but browsers do not run scripts in
+  stored pages, and some do not preview PDFs.
+
 ### Admin API
 
 Only `/health` and `/metrics` are open. Every `/v1` endpoint needs the
@@ -400,8 +428,8 @@ docker compose up -d
 curl -i http://127.0.0.1:3903/health
 ```
 
-If ports 3900 and 3903 are taken, set `JOLANG_S3_PORT` and
-`JOLANG_ADMIN_PORT` in a `.env` file next to `compose.yaml`.
+If ports 3900, 3903 and 3904 (web UI) are taken, set `JOLANG_S3_PORT`,
+`JOLANG_ADMIN_PORT` and `JOLANG_UI_PORT` in a `.env` file next to `compose.yaml`.
 
 Admin commands run inside the container:
 
@@ -555,6 +583,25 @@ then use `https://s3.example.com` as their endpoint.
 The firewall only needs 22, 80 and 443 open. Ports 3900 and 3903 stay bound
 to localhost.
 
+### Publishing the web UI
+
+The UI can share the S3 domain: `ui` is too short to be a bucket name, so
+`/ui/` never hides one. Add this next to `location /`:
+
+```nginx
+    location /ui/ {
+        proxy_pass http://127.0.0.1:3904;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 64k;
+        proxy_request_buffering on;
+    }
+```
+
+Anyone who gets the admin token can then sign in from anywhere. If you always
+connect from the same addresses, add `allow <address>; deny all;`.
+
 ### Virtual-host style
 
 To serve `https://photos.s3.example.com/key` as well:
@@ -592,6 +639,7 @@ All settings, with their defaults and explanations, are in
 | top level | `data_dir`, `master_key_file`, `region` |
 | `[s3_api]` | `listen`, `root_domain` |
 | `[admin_api]` | `listen`, `token_sha256` |
+| `[web_ui]` | `listen`, `s3_url` |
 | `[maintenance]` | intervals, grace period, scrub rate, snapshot retention |
 | `[limits]` | timeouts, header size, body idle timeout, per-key rate limit |
 | `[log]` | level and format |
@@ -612,7 +660,7 @@ bash scripts/image-smoke.sh IMAGE  # setup, upload, restart and restore with a b
 The code is layered, and imports flow one way:
 
 ```
-cmd/jolang  →  adapters (s3api, adminapi)  →  services (object, bucket, keys, maintenance)  →  domain (meta, block)
+cmd/jolang  →  adapters (s3api, adminapi, webui)  →  services (object, bucket, keys, maintenance)  →  domain (meta, block)
 ```
 
 Rules every change follows:
