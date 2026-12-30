@@ -16,3 +16,9 @@ coverage.*
 # Editors
 .idea/
 .vscode/
+
+# Deployment secrets and state
+/deploy/.env
+/deploy/admin.env
+/deploy/config/
+/deploy/data/

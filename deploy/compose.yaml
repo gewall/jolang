@@ -1,0 +1,23 @@
+# jolang behind a reverse proxy on the same host. Run setup.sh first.
+# Ports are published on localhost only; override them in .env.
+services:
+  jolang:
+    image: ${JOLANG_IMAGE:-ghcr.io/gewall/jolang:latest}
+    container_name: ${JOLANG_CONTAINER:-jolang}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${JOLANG_S3_PORT:-3900}:3900"
+      - "127.0.0.1:${JOLANG_ADMIN_PORT:-3903}:3903"
+    volumes:
+      - ./config:/etc/jolang:ro
+      - ./data:/var/lib/jolang
+    environment:
+      GOMEMLIMIT: 200MiB
+    mem_limit: 256m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 45s # longer than limits.shutdown_timeout
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }

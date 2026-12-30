@@ -10,7 +10,7 @@ Security and durability come before features:
 
 - an object is only visible once its data is safely on disk;
 - secrets never leave the server in plain text;
-- every change must pass crash, fuzz and vulnerability checks.
+- every change must pass race, fuzz and vulnerability checks.
 
 - [Status](#status)
 - [Features](#features)
@@ -33,7 +33,7 @@ Security and durability come before features:
 | 1 | Buckets, objects, listing, SigV4 and presigned URLs, bbolt metadata, block store, sealed secrets | done |
 | 2 | Multipart, aws-chunked uploads, checksums, copy, virtual-host style, limits, fuzzing | done |
 | 3 | Admin API, garbage collection, scrub, snapshots, audit log, Prometheus metrics | done |
-| 4 | Hardening: crash testing, long fuzzing, backup runbook, Docker image, v1.0 | next |
+| 4 | Hardening: crash testing, long fuzzing, off-site backups, v1.0 | next |
 
 After v1.0: web UI, multi-node cluster, static website hosting and CORS,
 lifecycle rules, encryption at rest, object tagging.
@@ -345,8 +345,8 @@ data_dir/
 A complete backup has three parts:
 
 1. **The master key file**, stored apart from the data. Without it, no access
-   key can be used. Without it, every key must be recreated and its new
-   secret handed to its clients.
+   key works: every key must be recreated and its new secret handed to its
+   clients.
 2. **A metadata snapshot.** Run `jolang snapshot` and copy the newest
    `snapshots/meta-*.db`. Never copy a live `meta.db`, because the copy can be
    torn.
@@ -382,10 +382,53 @@ After a restore:
 ## Deploying on a VPS
 
 This setup puts jolang behind nginx, which terminates TLS. jolang itself
-listens only on localhost. These steps cover a native install with systemd on
-Linux. A Docker image arrives in phase 4.
+listens only on localhost. Run it either with Docker or natively with
+systemd, then [put nginx in front](#nginx).
 
-### 1. Install the binary
+### Docker
+
+CI publishes `ghcr.io/gewall/jolang` (linux/amd64) from `main` once every test
+has passed: `latest`, plus `sha-<commit>` tags to pin. The image has no shell
+and runs as an unprivileged user (uid 65532).
+
+Copy the files in [`deploy/`](deploy) to a directory on the server, such as
+`~/apps/jolang`, and run:
+
+```sh
+bash setup.sh          # config, admin token (saved to admin.env), master key
+docker compose up -d
+curl -i http://127.0.0.1:3903/health
+```
+
+If ports 3900 and 3903 are taken, set `JOLANG_S3_PORT` and
+`JOLANG_ADMIN_PORT` in a `.env` file next to `compose.yaml`.
+
+Admin commands run inside the container:
+
+```sh
+docker exec --env-file admin.env jolang jolang key create laptop --create-bucket
+docker exec --env-file admin.env jolang jolang status
+```
+
+To deploy new images automatically, run `auto-pull.sh` from cron. The server
+pulls the image, so CI needs no access to it:
+
+```
+*/5 * * * * $HOME/apps/jolang/auto-pull.sh >> $HOME/apps/jolang/autopull.log 2>&1
+```
+
+Back up `config/master.key` off the server. To restore a snapshot:
+
+```sh
+docker compose stop
+docker run --rm -v "$PWD/config:/etc/jolang:ro" -v "$PWD/data:/var/lib/jolang" \
+  ghcr.io/gewall/jolang restore-snapshot /var/lib/jolang/snapshots/meta-20261222T030000Z.db
+docker compose start
+```
+
+### Native install with systemd
+
+#### 1. Install the binary
 
 On your machine, build for the server:
 
@@ -403,7 +446,7 @@ sudo useradd --system --home /var/lib/jolang --shell /usr/sbin/nologin jolang
 sudo install -d -o jolang -g jolang -m 0700 /etc/jolang /var/lib/jolang
 ```
 
-### 2. Configure
+#### 2. Configure
 
 Create `/etc/jolang/jolang.toml` from `jolang.example.toml`. The defaults
 already point at `/var/lib/jolang` and `/etc/jolang/master.key`.
@@ -422,7 +465,7 @@ sudoedit /etc/jolang/jolang.toml   # add the token_sha256 line under [admin_api]
   `alias jolang='jolang --admin-url http://127.0.0.1:3903'`, with
   `JOLANG_ADMIN_TOKEN` exported.
 
-### 3. Run it with systemd
+#### 3. Run the service
 
 `/etc/systemd/system/jolang.service`:
 
@@ -466,7 +509,7 @@ curl -s http://127.0.0.1:3903/health
 On `SIGTERM`, jolang stops accepting requests and lets running ones finish,
 for up to `limits.shutdown_timeout` (30s). Keep `TimeoutStopSec` above that.
 
-### 4. Put nginx in front
+### nginx
 
 Point a DNS record (for example `s3.example.com`) at the VPS and get a
 certificate, for instance with `certbot --nginx -d s3.example.com`. Then add
@@ -528,7 +571,7 @@ Path-style requests keep working.
 Scrape `http://127.0.0.1:3903/metrics` from a Prometheus on the same host, or
 through an SSH tunnel. Use `/health` for uptime checks.
 
-### Upgrading
+### Upgrading a native install
 
 1. Run `jolang snapshot`.
 2. Replace `/usr/local/bin/jolang`.
@@ -561,6 +604,7 @@ bash scripts/cover.sh  # tests with -race (when cgo is available) and the 85% co
 golangci-lint run      # lint, including gosec and the package layering rules
 bash scripts/fuzz.sh   # fuzz the parsers (30s per target by default)
 bash scripts/gate.sh   # end to end: AWS CLI 5 GiB round trip, rclone 10k files, memory ceiling
+bash scripts/image-smoke.sh IMAGE  # setup, upload, restart and restore with a built image
 ```
 
 `make check` runs lint, coverage and govulncheck.
