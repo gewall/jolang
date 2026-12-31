@@ -2,6 +2,7 @@
 {{$b := .Data.Bucket}}
 <p><a href="/ui/buckets">All buckets</a></p>
 <h1>{{$b.Name}}</h1>
+<nav class="tabs" aria-label="Bucket"><a href="/ui/buckets/{{$b.Name}}/files">Files</a><a href="/ui/buckets/{{$b.Name}}" aria-current="page">Access and settings</a></nav>
 <p class="hint">Created {{time $b.CreatedAt}}</p>
 <section><h2>Access</h2>
 {{if .Data.Access}}

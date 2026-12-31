@@ -35,9 +35,6 @@ Security and durability come before features:
 | 3 | Admin API, garbage collection, scrub, snapshots, audit log, Prometheus metrics | done |
 | 4 | Hardening: crash testing, long fuzzing, off-site backups, v1.0 | next |
 
-The web UI covers buckets, keys, grants and maintenance; browsing, uploading
-and downloading files in it comes next.
-
 After v1.0: multi-node cluster, static website hosting and CORS,
 lifecycle rules, encryption at rest, object tagging.
 
@@ -82,7 +79,7 @@ server-side encryption, tagging, object lock. Requests for them get a clean
 
 **Operations**
 
-- **Web UI** (optional) for buckets, access keys, grants and maintenance.
+- **Web UI** (optional) for files, buckets, access keys, grants and maintenance.
 - **Admin API** on its own port, protected by a bearer token. The server
   stores only the token's SHA-256.
 - **Background maintenance:**
@@ -285,8 +282,9 @@ matching command (`jolang gc`, `jolang scrub`, `jolang snapshot`).
 
 ### Web UI
 
-The web UI manages buckets, access keys, grants and maintenance from a
-browser. It is off by default. To turn it on:
+The web UI manages files, buckets, access keys, grants and maintenance from a
+browser: browse folders, upload by dragging files or folders in, download and
+delete. Files over 5 GiB need an S3 client. It is off by default. To turn it on:
 
 ```toml
 [web_ui]
@@ -301,7 +299,9 @@ or [publish it through nginx](#publishing-the-web-ui).
 - **Sessions** end after an hour without activity, after 12 hours, or when
   the server restarts.
 - **Wrong tokens:** an address is blocked for 10 minutes after 10 of them.
-- **Audit:** sign-ins and changes are logged as `msg="web ui"` lines.
+- **Admin token:** with the UI on, whoever holds it can read and delete every
+  stored file, not only manage keys.
+- **Audit:** sign-ins, changes, uploads and downloads are logged as `msg="web ui"` lines.
 - **Stored files:** while the UI is on, S3 responses carry
   `Content-Security-Policy: sandbox`, so a stored HTML file cannot act with
   your session. S3 clients are unaffected, but browsers do not run scripts in
@@ -594,8 +594,13 @@ The UI can share the S3 domain: `ui` is too short to be a bucket name, so
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        client_max_body_size 64k;
-        proxy_request_buffering on;
+        # Uploads up to 5 GiB, streamed; jolang limits everything else itself.
+        client_max_body_size    5g;
+        proxy_http_version      1.1;
+        proxy_request_buffering off;
+        proxy_buffering         off;
+        proxy_read_timeout      300s;
+        proxy_send_timeout      300s;
     }
 ```
 

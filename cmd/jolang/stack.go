@@ -118,10 +118,12 @@ func newWebUI(cfg config.Config, st *stack, logger *slog.Logger) http.Handler {
 		s3URL = "http://" + cfg.S3API.Listen
 	}
 	return webui.NewHandler(webui.Options{
-		TokenSHA256: cfg.AdminAPI.TokenSHA256,
-		Keys:        st.keys,
-		Buckets:     st.buckets,
-		Maintenance: st.maint,
+		TokenSHA256:     cfg.AdminAPI.TokenSHA256,
+		Keys:            st.keys,
+		Buckets:         st.buckets,
+		Objects:         st.objects,
+		BodyIdleTimeout: cfg.Limits.BodyIdleTimeout.Duration,
+		Maintenance:     st.maint,
 		Counts: func(ctx context.Context) (webui.Counts, error) {
 			c, err := st.meta.Stats(ctx)
 			return webui.Counts{

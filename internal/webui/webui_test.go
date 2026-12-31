@@ -110,6 +110,7 @@ type harness struct {
 	h       http.Handler
 	keys    *fakeKeys
 	buckets *fakeBuckets
+	objects *fakeObjects
 	maint   *fakeMaint
 	counts  Counts
 	logs    bytes.Buffer
@@ -119,14 +120,14 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	sum := sha256.Sum256([]byte(token))
-	hs := &harness{t: t, now: time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC), maint: &fakeMaint{},
+	hs := &harness{t: t, now: time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC), maint: &fakeMaint{}, objects: &fakeObjects{all: map[string]fakeObject{}},
 		keys: &fakeKeys{all: []meta.AccessKey{{ID: "JK1", Name: "laptop"}, {ID: "JK2", Name: "<b>evil</b>"}}},
 		buckets: &fakeBuckets{all: map[string]meta.Bucket{
 			"photos": {Name: "photos", Grants: map[string]meta.Permission{"JK1": meta.PermRead}},
 			"full":   {Name: "full", Grants: map[string]meta.Permission{}},
 		}}}
 	hs.h = NewHandler(Options{
-		TokenSHA256: hex.EncodeToString(sum[:]), Keys: hs.keys, Buckets: hs.buckets, Maintenance: hs.maint,
+		TokenSHA256: hex.EncodeToString(sum[:]), Keys: hs.keys, Buckets: hs.buckets, Objects: hs.objects, Maintenance: hs.maint,
 		Counts: func(context.Context) (Counts, error) { return hs.counts, hs.keys.err },
 		S3URL:  "https://s3.example.com", Region: "jolang", Version: "test",
 		Logger: slog.New(slog.NewTextHandler(&hs.logs, nil)), Now: func() time.Time { return hs.now },
@@ -180,6 +181,7 @@ func TestEverythingNeedsASession(t *testing.T) {
 		{"GET", "/ui/maintenance"}, {"GET", "/ui/status"}, {"GET", "/ui/nope"}, {"POST", "/ui/logout"},
 		{"POST", "/ui/keys"}, {"POST", "/ui/keys/JK1/delete"}, {"POST", "/ui/buckets"},
 		{"POST", "/ui/buckets/photos/delete"}, {"POST", "/ui/buckets/photos/grants"}, {"POST", "/ui/maintenance/gc"},
+		{"GET", "/ui/buckets/photos/files"}, {"GET", "/ui/buckets/photos/download?key=a"}, {"POST", "/ui/buckets/photos/files/delete"},
 	} {
 		for _, c := range []*http.Cookie{nil, {Name: cookieName, Value: "forged"}} {
 			hs.cookie = c

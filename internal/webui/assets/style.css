@@ -99,7 +99,7 @@ td form { margin: 0; }
 .stack label { font-weight: 600; }
 .stack .hint { margin: 0 0 .75rem; font-size: .925rem; }
 .stack button { margin-top: .5rem; }
-input:not([type="checkbox"]), select {
+input:not([type="checkbox"], [type="file"]), select {
   width: 100%; font: inherit; color: inherit; background: var(--enamel);
   border: 1px solid var(--soft); border-radius: 6px; padding: .55rem .7rem;
 }
@@ -122,6 +122,25 @@ button:disabled { opacity: .5; cursor: default; filter: none; }
 fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.5rem; }
 legend { padding: 0; font-weight: 650; margin-bottom: .5rem; }
 legend code { font-weight: 400; color: var(--soft); margin-left: .5rem; }
+
+.tabs { display: flex; gap: 1.25rem; margin: 0 0 1.5rem; border-bottom: 1px solid var(--line); }
+.tabs a { margin-bottom: -1px; }
+.crumbs ol { display: flex; flex-wrap: wrap; list-style: none; padding: 0; margin: 0 0 1rem; }
+.crumbs li::after { content: "/"; color: var(--soft); margin: 0 .5rem; }
+.drop { margin-top: 0; margin-bottom: 1.75rem; padding: 1.25rem 1.5rem; background: var(--enamel); border: 2px dashed var(--line); border-radius: 6px; }
+.drop.over { border-color: var(--rim); border-style: solid; }
+.drop p:last-of-type { margin: .75rem 0 0; }
+.drop #upload-summary:empty { display: none; }
+.drop ul { list-style: none; padding: 0; margin: 0; }
+.drop li { display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center; margin-top: .6rem; overflow-wrap: anywhere; }
+.drop progress { flex: 1 1 10rem; max-width: 20rem; accent-color: var(--rim); }
+.drop .why { color: var(--rust); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.visually-hidden:focus-visible { outline: none; }
+label:has(+ .visually-hidden:focus-visible) { outline: 3px solid var(--rim); outline-offset: 2px; }
+.files td:first-child, .files th:first-child { width: 2.25rem; padding-right: 0; }
+.files tbody th { white-space: normal; overflow-wrap: anywhere; min-width: 12rem; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; margin-top: 1.25rem; }
 
 .creds div { margin-bottom: 1rem; }
 .creds dt { color: var(--soft); }

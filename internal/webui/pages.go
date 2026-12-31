@@ -19,22 +19,24 @@ import (
 
 func parsePages() map[string]*template.Template {
 	funcs := template.FuncMap{
-		"bytes": formatBytes,
-		"time":  func(t time.Time) string { return t.UTC().Format("2 Jan 2006, 15:04 UTC") },
-		"plural": func(n int, one, many string) string {
-			if n == 1 {
-				return "1 " + one
-			}
-			return fmt.Sprintf("%d %s", n, many)
-		},
-		"base": filepath.Base,
+		"bytes":  formatBytes,
+		"time":   func(t time.Time) string { return t.UTC().Format("2 Jan 2006, 15:04 UTC") },
+		"plural": plural,
+		"base":   filepath.Base,
 	}
 	layout := template.Must(template.New("").Funcs(funcs).ParseFS(templateFS, "templates/layout.html"))
 	pages := map[string]*template.Template{}
-	for _, name := range []string{"login", "error", "overview", "buckets", "bucket", "keys", "key-created", "maintenance"} {
+	for _, name := range []string{"login", "error", "overview", "files", "buckets", "bucket", "keys", "key-created", "maintenance"} {
 		pages[name] = template.Must(template.Must(layout.Clone()).ParseFS(templateFS, "templates/"+name+".html"))
 	}
 	return pages
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
 }
 
 func formatBytes(n int64) string {

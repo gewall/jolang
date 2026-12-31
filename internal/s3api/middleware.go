@@ -5,12 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
 	"strings"
 	"time"
+
+	"github.com/gewall/jolang/internal/idle"
 )
 
 type middleware func(http.Handler) http.Handler
@@ -164,51 +165,16 @@ func recoverPanic(logger *slog.Logger, sw *statusWriter, r *http.Request) {
 	}
 }
 
-// withIdleTimeouts cuts a request whose body stops arriving, or whose
-// response stops being read, for idle: one stalled client must not hold a
-// connection and its buffers forever. The deadline moves forward on every
-// Read and Write, so large but steady transfers are never cut.
-func withIdleTimeouts(idle time.Duration) middleware {
+// withIdleTimeouts cuts transfers that make no progress for limit.
+func withIdleTimeouts(limit time.Duration) middleware {
 	return func(next http.Handler) http.Handler {
-		if idle <= 0 {
-			return next
-		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rc := http.NewResponseController(w)
-			r.Body = &idleReader{ReadCloser: r.Body, rc: rc, idle: idle}
-			next.ServeHTTP(&idleWriter{ResponseWriter: w, rc: rc, idle: idle}, r)
-			// Clear our deadline so it cannot outlive this request on a
-			// kept-alive connection (net/http only resets write deadlines
-			// itself when WriteTimeout is set, and ours is zero).
-			_ = rc.SetWriteDeadline(time.Time{})
+			w, done := idle.Wrap(w, r, limit)
+			defer done()
+			next.ServeHTTP(w, r)
 		})
 	}
 }
-
-type idleReader struct {
-	io.ReadCloser
-	rc   *http.ResponseController
-	idle time.Duration
-}
-
-func (r *idleReader) Read(p []byte) (int, error) {
-	_ = r.rc.SetReadDeadline(time.Now().Add(r.idle)) // unsupported only in tests' recorders
-	return r.ReadCloser.Read(p)
-}
-
-type idleWriter struct {
-	http.ResponseWriter
-	rc   *http.ResponseController
-	idle time.Duration
-}
-
-func (w *idleWriter) Write(p []byte) (int, error) {
-	_ = w.rc.SetWriteDeadline(time.Now().Add(w.idle))
-	return w.ResponseWriter.Write(p)
-}
-
-// Unwrap lets http.ResponseController reach the underlying writer.
-func (w *idleWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // withSandbox, when on, isolates every response shown in a browser: no
 // scripts, and an origin of its own.

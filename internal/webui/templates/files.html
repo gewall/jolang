@@ -1,0 +1,28 @@
+{{define "content"}}
+{{$d := .Data}}
+{{if $d.Crumbs}}<nav class="crumbs" aria-label="Folders above"><ol>{{range $d.Crumbs}}<li><a href="{{.URL}}">{{.Name}}</a></li>{{end}}</ol></nav>{{else}}<p><a href="/ui/buckets">All buckets</a></p>{{end}}
+<h1>{{$d.Here}}</h1>
+{{if not $d.Crumbs}}<nav class="tabs" aria-label="Bucket"><a href="/ui/buckets/{{$d.Bucket}}/files" aria-current="page">Files</a><a href="/ui/buckets/{{$d.Bucket}}">Access and settings</a></nav>{{end}}
+
+<section class="drop" id="drop" data-base="/ui/buckets/{{$d.Bucket}}" data-prefix="{{$d.Prefix}}" data-max="{{$d.MaxSize}}">
+  <p><strong>Drop files or folders here</strong> to upload them to {{$d.Here}}, or choose them.</p>
+  <label class="button" for="pick">Choose files</label><input class="visually-hidden" type="file" id="pick" multiple>
+  <noscript><p class="problem">Uploading needs JavaScript.</p></noscript>
+  <p id="upload-summary" role="status"></p>
+  <ul id="uploads"></ul>
+</section>
+
+{{if or $d.Folders $d.Files}}
+<form method="post" action="/ui/buckets/{{$d.Bucket}}/files/delete" hx-confirm="Delete the selected items? Folders are deleted with everything in them. This cannot be undone.">
+<input type="hidden" name="prefix" value="{{$d.Prefix}}">
+<div class="scroll" hx-confirm="unset"><table class="files">
+<thead><tr><th scope="col"><input type="checkbox" id="all" aria-label="Select everything on this page"></th><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Modified</th></tr></thead>
+<tbody>
+{{range $d.Folders}}<tr><td><input type="checkbox" name="folder" value="{{.Key}}" aria-label="Select folder {{.Name}}"></td><th scope="row"><a href="{{.URL}}">{{.Name}}</a></th><td class="hint">Folder</td><td></td></tr>
+{{end}}{{range $d.Files}}<tr><td><input type="checkbox" name="file" value="{{.Key}}" aria-label="Select {{.Name}}"></td><th scope="row"><a href="{{.URL}}" download hx-boost="false">{{.Name}}</a></th><td class="num">{{bytes .Size}}</td><td>{{time .Modified}}</td></tr>
+{{end}}</tbody></table></div>
+<div class="actions" hx-confirm="unset"><button class="danger">Delete selected</button>
+{{if $d.Paged}}<a href="/ui/buckets/{{$d.Bucket}}/files{{with $d.Prefix}}?prefix={{.}}{{end}}">First page</a>{{end}}{{with $d.Next}}<a href="{{.}}">Next page</a>{{end}}</div>
+</form>
+{{else}}<p>{{if $d.Paged}}There is nothing more here.{{else if $d.Prefix}}This folder is empty.{{else}}This bucket is empty.{{end}}</p>{{end}}
+{{end}}

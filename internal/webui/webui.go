@@ -1,7 +1,7 @@
-// Package webui is the browser interface for the operator: buckets, access
-// keys, grants and maintenance, under /ui/. Pages are rendered on the
-// server and work without JavaScript; htmx adds in-place navigation,
-// confirmations and live status.
+// Package webui is the browser interface for the operator: files, buckets,
+// access keys, grants and maintenance, under /ui/. Pages are rendered on the
+// server and work without JavaScript, except uploads; htmx adds in-place
+// navigation, confirmations and live status.
 //
 // It may share a domain with the S3 API, so it must never trust "same
 // origin" alone: scripts and styles need a per-response nonce, and the S3
@@ -28,6 +28,7 @@ import (
 	"github.com/gewall/jolang/internal/keys"
 	"github.com/gewall/jolang/internal/maintenance"
 	"github.com/gewall/jolang/internal/meta"
+	"github.com/gewall/jolang/internal/object"
 )
 
 type keyService interface {
@@ -44,6 +45,14 @@ type bucketService interface {
 	Grant(ctx context.Context, name, accessKeyID string, p meta.Permission) error
 }
 
+type objectService interface {
+	List(ctx context.Context, in object.ListInput) (object.ListOutput, error)
+	Head(ctx context.Context, in object.GetInput) (object.GetOutput, error)
+	Get(ctx context.Context, in object.GetInput) (object.GetOutput, error)
+	Put(ctx context.Context, in object.PutInput) (meta.Object, error)
+	DeleteMany(ctx context.Context, bucket string, keys []string) ([]object.DeleteResult, error)
+}
+
 type maintainer interface {
 	Trigger(job string) error
 	Status() maintenance.Status
@@ -58,18 +67,22 @@ type Options struct {
 	TokenSHA256 string
 	Keys        keyService
 	Buckets     bucketService
+	Objects     objectService
 	Maintenance maintainer
 	Counts      func(context.Context) (Counts, error)
 	// S3URL and Region go into client setup instructions.
 	S3URL, Region string
 	Version       string
-	Logger        *slog.Logger
-	Now           func() time.Time
+	// BodyIdleTimeout cuts an upload or download that makes no progress for
+	// this long. Zero disables it.
+	BodyIdleTimeout time.Duration
+	Logger          *slog.Logger
+	Now             func() time.Time
 }
 
 const (
 	cookieName  = "jolang_session"
-	maxFormSize = 64 << 10
+	maxFormSize = 1 << 20 // fits a page of selected file names
 	formTimeout = 30 * time.Second
 )
 
@@ -109,20 +122,24 @@ func NewHandler(opts Options) http.Handler {
 	mux.HandleFunc("GET /ui/login", u.loginPage)
 	mux.HandleFunc("POST /ui/login", u.login)
 	for pattern, fn := range map[string]handlerFunc{
-		"GET /ui/{$}":                    u.overview,
-		"GET /ui/status":                 u.status,
-		"POST /ui/logout":                u.logout,
-		"GET /ui/buckets":                u.listBuckets,
-		"POST /ui/buckets":               u.createBucket,
-		"GET /ui/buckets/{name}":         u.showBucket,
-		"POST /ui/buckets/{name}/delete": u.deleteBucket,
-		"POST /ui/buckets/{name}/grants": u.setGrant,
-		"GET /ui/keys":                   u.listKeys,
-		"POST /ui/keys":                  u.createKey,
-		"POST /ui/keys/{id}/delete":      u.deleteKey,
-		"GET /ui/maintenance":            u.maintenance,
-		"POST /ui/maintenance/{job}":     u.runJob,
-		"GET /ui/":                       u.notFound,
+		"GET /ui/{$}":                          u.overview,
+		"GET /ui/status":                       u.status,
+		"POST /ui/logout":                      u.logout,
+		"GET /ui/buckets":                      u.listBuckets,
+		"POST /ui/buckets":                     u.createBucket,
+		"GET /ui/buckets/{name}":               u.showBucket,
+		"POST /ui/buckets/{name}/delete":       u.deleteBucket,
+		"POST /ui/buckets/{name}/grants":       u.setGrant,
+		"GET /ui/buckets/{name}/files":         u.files,
+		"PUT /ui/buckets/{name}/files":         u.upload,
+		"GET /ui/buckets/{name}/download":      u.download,
+		"POST /ui/buckets/{name}/files/delete": u.deleteFiles,
+		"GET /ui/keys":                         u.listKeys,
+		"POST /ui/keys":                        u.createKey,
+		"POST /ui/keys/{id}/delete":            u.deleteKey,
+		"GET /ui/maintenance":                  u.maintenance,
+		"POST /ui/maintenance/{job}":           u.runJob,
+		"GET /ui/":                             u.notFound,
 	} {
 		mux.Handle(pattern, u.signedIn(fn))
 	}
@@ -177,9 +194,12 @@ func (u *ui) protect(next http.Handler) http.Handler {
 		if isHTTPS(r) {
 			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}
-		// Forms are small: a client that trickles one is cut off.
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(formTimeout))
-		r.Body = http.MaxBytesReader(w, r.Body, maxFormSize)
+		if r.Method == http.MethodPost {
+			// Forms are small: a client that trickles one is cut off.
+			// Uploads (PUT) are bounded by their handler instead.
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(formTimeout))
+			r.Body = http.MaxBytesReader(w, r.Body, maxFormSize)
+		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), nonceKey{}, nonce)))
 	})
 }
@@ -193,6 +213,7 @@ type request struct {
 	w         http.ResponseWriter
 	r         *http.Request
 	sessionID string
+	target    string // the file or files acted on, for the audit trail
 }
 
 func (q *request) ctx() context.Context { return q.r.Context() }
@@ -213,24 +234,32 @@ func (u *ui) signedIn(fn handlerFunc) http.Handler {
 		if err != nil {
 			status = u.fail(r.Context(), q, err)
 		}
-		if r.Method != http.MethodGet { // the audit trail: every change
-			u.audit(r, status)
+		if r.Method == http.MethodPost || r.Method == http.MethodPut { // every change
+			u.audit(r, status, q.target)
 		}
 	})
 }
 
-func (u *ui) audit(r *http.Request, status int) {
-	u.opts.Logger.LogAttrs(r.Context(), slog.LevelInfo, "web ui",
+func (u *ui) audit(r *http.Request, status int, target string) {
+	attrs := []slog.Attr{
 		slog.String("method", r.Method),
 		slog.String("path", r.URL.Path),
 		slog.Int("status", status),
 		slog.String("client", clientAddr(r)),
-	)
+	}
+	if target != "" {
+		attrs = append(attrs, slog.String("target", target))
+	}
+	u.opts.Logger.LogAttrs(r.Context(), slog.LevelInfo, "web ui", attrs...)
 }
 
-// toLogin sends the browser to the sign-in page. A background htmx request
-// would swap that page into a fragment, so it is told to navigate instead.
+// toLogin sends the browser to the sign-in page. Background requests cannot
+// follow that, so htmx is told to navigate and an upload gets the status.
 func (u *ui) toLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPut {
+		http.Error(w, "You are signed out. Sign in and upload again.", http.StatusUnauthorized)
+		return
+	}
 	if r.Header.Get("HX-Request") == "true" && r.Header.Get("HX-Boosted") == "" {
 		w.Header().Set("HX-Redirect", "/ui/login")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -254,19 +283,19 @@ func (u *ui) renderLogin(w http.ResponseWriter, r *http.Request, status int, pro
 func (u *ui) login(w http.ResponseWriter, r *http.Request) {
 	client := clientAddr(r)
 	if u.logins.blocked(client) {
-		u.audit(r, http.StatusTooManyRequests)
+		u.audit(r, http.StatusTooManyRequests, "")
 		u.renderLogin(w, r, http.StatusTooManyRequests, "Too many wrong tokens. Try again in 10 minutes.")
 		return
 	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(r.PostFormValue("token"))))
 	if u.tokenHash == nil || subtle.ConstantTimeCompare(sum[:], u.tokenHash) != 1 {
 		u.logins.fail(client)
-		u.audit(r, http.StatusUnauthorized)
+		u.audit(r, http.StatusUnauthorized, "")
 		u.renderLogin(w, r, http.StatusUnauthorized, "That token is not valid. Check that you copied all of it.")
 		return
 	}
 	u.setCookie(w, r, u.sessions.create(), int(maxAge.Seconds()))
-	u.audit(r, http.StatusSeeOther)
+	u.audit(r, http.StatusSeeOther, "")
 	http.Redirect(w, r, "/ui/", http.StatusSeeOther)
 }
 
@@ -305,6 +334,11 @@ var known = []struct {
 	{bucket.ErrInvalidName, problem{http.StatusBadRequest, "Bucket names are 3 to 63 lowercase letters, digits, dots or hyphens, and start and end with a letter or digit."}},
 	{bucket.ErrAlreadyOwnedByYou, problem{http.StatusConflict, "A bucket with that name already exists."}},
 	{bucket.ErrAlreadyExists, problem{http.StatusConflict, "A bucket with that name already exists."}},
+	{meta.ErrObjectNotFound, problem{http.StatusNotFound, "That file does not exist. It may have been deleted."}},
+	{object.ErrKeyTooLong, problem{http.StatusBadRequest, "The file name with its folders is too long: the limit is 1024 bytes."}},
+	{object.ErrInvalidKey, problem{http.StatusBadRequest, "That file name cannot be used."}},
+	{object.ErrEntityTooLarge, problem{http.StatusRequestEntityTooLarge, "The file is larger than 5 GiB. Upload it with an S3 client, which sends it in parts."}},
+	{object.ErrSizeMismatch, problem{http.StatusBadRequest, "The upload was cut short. Nothing was stored."}},
 	{maintenance.ErrBusy, problem{http.StatusConflict, "Another job is still running. Wait for it to finish."}},
 	{maintenance.ErrUnknownJob, problem{http.StatusNotFound, "There is no such job."}},
 }
@@ -328,6 +362,10 @@ func (u *ui) explain(ctx context.Context, err error) problem {
 
 func (u *ui) fail(ctx context.Context, q *request, err error) int {
 	p := u.explain(ctx, err)
+	if q.r.Method == http.MethodPut { // read by the upload script
+		http.Error(q.w, p.msg, p.status)
+		return p.status
+	}
 	section, _, _ := strings.Cut(strings.TrimPrefix(q.r.URL.Path, "/ui/"), "/")
 	if section != "buckets" && section != "keys" && section != "maintenance" {
 		section = ""

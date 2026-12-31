@@ -4,7 +4,7 @@
 <div class="scroll"><table>
 <thead><tr><th scope="col">Name</th><th scope="col">Who has access</th><th scope="col">Created</th></tr></thead>
 <tbody>{{range .Data.Buckets}}
-<tr><th scope="row"><a href="/ui/buckets/{{.Name}}">{{.Name}}</a></th>
+<tr><th scope="row"><a href="/ui/buckets/{{.Name}}/files">{{.Name}}</a></th>
 <td>{{range $i, $a := .Access}}{{if $i}}, {{end}}{{$a.Key.Name}}{{else}}<span class="hint">No one</span>{{end}}</td>
 <td>{{time .CreatedAt}}</td></tr>{{end}}
 </tbody></table></div>
