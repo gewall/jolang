@@ -10,6 +10,9 @@
 #   4. The server's peak resident memory stays under GATE_MAX_RSS_MB
 #      (default 100), it logs no errors, and the audit trail is there.
 #
+#   5. The release binary is under 30 MB, answers within a second of its
+#      start, and uses under 50 MB when idle.
+#
 # Needs: go, aws (CLI v2), rclone, curl.
 set -euo pipefail
 
@@ -31,7 +34,10 @@ trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
 
 step "build and start jolang"
-go build -o "$work/jolang" ./cmd/jolang
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$work/jolang" ./cmd/jolang
+size_mb="$(($(stat -c %s "$work/jolang") / 1000000))"
+echo "binary: ${size_mb} MB (limit 30 MB)"
+[ "$size_mb" -lt 30 ] || { echo "FAIL: binary too large"; exit 1; }
 token_out="$("$work/jolang" admin-token)"
 JOLANG_ADMIN_TOKEN="$(sed -n 's/^Admin token (shown only now): //p' <<<"$token_out")"
 token_hash="$(sed -n 's/^ *token_sha256 = //p' <<<"$token_out")"
@@ -51,9 +57,15 @@ jolang() { "$work/jolang" -c "$work/jolang.toml" "$@"; }
 jolang init >/dev/null
 # Start the binary itself, not the function: a backgrounded function runs in
 # a subshell, and $! would then be that shell instead of the server.
+started_ms="$(date +%s%3N)"
 "$work/jolang" -c "$work/jolang.toml" server 2>"$work/server.log" &
 pid=$!
-for _ in $(seq 50); do curl -sf -o /dev/null "$admin/health" && break; sleep 0.2; done
+for _ in $(seq 500); do curl -sf -o /dev/null "$admin/health" && break; sleep 0.02; done
+start_ms="$(($(date +%s%3N) - started_ms))"
+idle_kb="$(awk '/^VmRSS/ {print $2}' "/proc/$pid/status")"
+echo "ready in ${start_ms} ms (limit 1000), idle memory $((idle_kb / 1024)) MB (limit 50)"
+[ "$start_ms" -lt 1000 ] || { echo "FAIL: slow start"; exit 1; }
+[ "$((idle_kb / 1024))" -lt 50 ] || { echo "FAIL: idle memory over the limit"; exit 1; }
 creds="$(jolang key create gate --create-bucket)"
 AWS_ACCESS_KEY_ID="$(sed -n 's/^Access key ID: *//p' <<<"$creds")"
 AWS_SECRET_ACCESS_KEY="$(sed -n 's/^Secret access key: *//p' <<<"$creds")"

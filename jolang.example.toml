@@ -51,6 +51,12 @@ body_idle_timeout = "60s"
 # by SDKs with backoff. 0 disables the limit.
 requests_per_second = 500
 requests_burst = 1000
+# S3 requests served at once, for all keys together; more get 503 SlowDown.
+# Each may hold 1-2 MiB, so this bounds memory. 0 disables the limit.
+max_concurrent_requests = 100
+# Refuse uploads (507) when less than this much of the data disk is free, so
+# that deletes and garbage collection still have room to work. 0 disables it.
+min_free_percent = 5
 
 [log]
 level = "info"   # debug, info, warn, error

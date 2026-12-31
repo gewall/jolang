@@ -22,3 +22,5 @@ coverage.*
 /deploy/admin.env
 /deploy/config/
 /deploy/data/
+/deploy/backup.env
+/deploy/.backup.lock

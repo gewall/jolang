@@ -61,6 +61,9 @@ var (
 	ErrSignatureDoesNotMatch = Error{"SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided.", http.StatusForbidden}
 	ErrSlowDown              = Error{"SlowDown", "Please reduce your request rate.", http.StatusServiceUnavailable}
 
+	// Not an AWS code: AWS never runs out. 507 is not retried by the SDKs.
+	ErrInsufficientStorage = Error{"InsufficientStorage", "The server is almost out of disk space and refuses new data.", http.StatusInsufficientStorage}
+
 	ErrAuthorizationHeaderMalformed = Error{"AuthorizationHeaderMalformed", "The authorization header is malformed.", http.StatusBadRequest}
 	ErrBucketAlreadyExists          = Error{"BucketAlreadyExists", "The requested bucket name is not available.", http.StatusConflict}
 	ErrContentSHA256Mismatch        = Error{"XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", http.StatusBadRequest}

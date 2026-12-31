@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"github.com/gewall/jolang/internal/bucket"
 	"github.com/gewall/jolang/internal/config"
 	"github.com/gewall/jolang/internal/datadir"
+	"github.com/gewall/jolang/internal/diskspace"
 	"github.com/gewall/jolang/internal/keys"
 	"github.com/gewall/jolang/internal/logging"
 	"github.com/gewall/jolang/internal/maintenance"
@@ -60,6 +62,9 @@ func openStack(cfg config.Config, logger *slog.Logger) (*stack, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkMetadataPresent(cfg.DataDir); err != nil {
+		return nil, err
+	}
 	db, err := bboltstore.Open(filepath.Join(cfg.DataDir, "meta.db"))
 	if err != nil {
 		return nil, err
@@ -76,6 +81,11 @@ func openStack(cfg config.Config, logger *slog.Logger) (*stack, error) {
 			Uploads: st.Uploads, Blocks: st.Blocks, GCQueue: st.GCQueue,
 		}, err
 	})
+	disk := diskspace.NewGuard(cfg.DataDir, cfg.Limits.MinFreePercent)
+	m.WatchDisk(func() (uint64, uint64, error) {
+		u, err := disk.Usage()
+		return u.Free, u.Total, err
+	})
 	mc := cfg.Maintenance
 	maint := maintenance.NewService(db, blocks, db, maintenance.Config{
 		Grace:               mc.GCGrace.Duration,
@@ -88,13 +98,31 @@ func openStack(cfg config.Config, logger *slog.Logger) (*stack, error) {
 		blocks:  blocks,
 		keys:    keys.NewService(db, box, now),
 		buckets: bucket.NewService(db, now),
-		objects: object.NewService(db, blocks, now),
+		objects: object.NewService(db, blocks, now, object.WithSpaceCheck(disk.Check)),
 		maint: maintenance.NewScheduler(maint, maintenance.Schedule{
 			GC: mc.GCInterval.Duration, Sweep: mc.SweepInterval.Duration,
 			Scrub: mc.ScrubInterval.Duration, Snapshot: mc.SnapshotInterval.Duration,
 		}, m),
 		metrics: m,
 	}, nil
+}
+
+// checkMetadataPresent refuses to start on blocks without a meta.db. An empty
+// database would be created in its place, and the next sweep would then
+// delete every block as an orphan, although a snapshot could bring them back.
+func checkMetadataPresent(dataDir string) error {
+	if _, err := os.Stat(filepath.Join(dataDir, "meta.db")); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	entries, err := os.ReadDir(filepath.Join(dataDir, "blocks"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("%s holds blocks but no meta.db: restore one with `jolang restore-snapshot` (see %s)",
+			dataDir, filepath.Join(dataDir, "snapshots"))
+	}
+	return nil
 }
 
 func (s *stack) Close() error { return s.meta.Close() }
@@ -198,6 +226,7 @@ func runServer(ctx context.Context, configPath string, logOut io.Writer, onListe
 		Region:          cfg.Region,
 		RootDomain:      cfg.S3API.RootDomain,
 		RateLimit:       ratelimit.New(cfg.Limits.RequestsPerSecond, cfg.Limits.RequestsBurst, time.Now),
+		MaxInFlight:     cfg.Limits.MaxConcurrentRequests,
 		BodyIdleTimeout: cfg.Limits.BodyIdleTimeout.Duration,
 		Observer:        st.metrics,
 		SandboxObjects:  uiln != nil,

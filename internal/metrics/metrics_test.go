@@ -72,3 +72,16 @@ func TestMetrics_WithoutCounts(t *testing.T) {
 		t.Fatal("record counts exported without a source")
 	}
 }
+
+func TestMetrics_WatchDisk(t *testing.T) {
+	var fail error
+	m := New(nil)
+	m.WatchDisk(func() (uint64, uint64, error) { return 30, 100, fail })
+	if out := scrape(t, m); !strings.Contains(out, "jolang_disk_free_bytes 30") || !strings.Contains(out, "jolang_disk_size_bytes 100") {
+		t.Fatalf("disk gauges missing:\n%s", out)
+	}
+	fail = errors.New("statfs failed")
+	if out := scrape(t, m); !strings.Contains(out, "jolang_disk_free_bytes -1") {
+		t.Fatal("a failing disk check must not look like free space")
+	}
+}

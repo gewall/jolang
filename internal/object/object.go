@@ -81,16 +81,38 @@ type Service struct {
 	blocks      blockStore
 	now         func() time.Time
 	rand        io.Reader
+	space       func() error // nil when unchecked
 	blockSize   int
 	minPartSize int64
 }
 
+// Option changes a Service.
+type Option func(*Service)
+
+// WithSpaceCheck makes operations that store data ask check first, and
+// before every block. Its error refuses the operation. Deletes, and
+// completing an upload whose parts are already stored, are never refused.
+func WithSpaceCheck(check func() error) Option {
+	return func(s *Service) { s.space = check }
+}
+
 // NewService returns a Service storing metadata in m and content in b.
-func NewService(m metaStore, b blockStore, now func() time.Time) *Service {
-	return &Service{
+func NewService(m metaStore, b blockStore, now func() time.Time, opts ...Option) *Service {
+	s := &Service{
 		meta: m, blocks: b, now: now, rand: rand.Reader,
 		blockSize: block.DefaultSize, minPartSize: MinPartSize,
 	}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+func (s *Service) checkSpace() error {
+	if s.space == nil {
+		return nil
+	}
+	return s.space()
 }
 
 // PutInput describes an upload.
@@ -154,6 +176,9 @@ type content struct {
 // metadata last.
 func (s *Service) writeContent(ctx context.Context, body io.Reader, size int64, inline bool) (content, error) {
 	var c content
+	if err := s.checkSpace(); err != nil { // also covers empty bodies
+		return content{}, err
+	}
 	sum := md5.New() // #nosec G401 -- ETag, see import.
 	buf := make([]byte, min(int64(s.blockSize), max(size, 1)))
 	for remaining := size; remaining > 0; {
@@ -166,6 +191,9 @@ func (s *Service) writeContent(ctx context.Context, body io.Reader, size int64, 
 		if inline {
 			c.inline = bytes.Clone(chunk)
 			continue
+		}
+		if err := s.checkSpace(); err != nil {
+			return content{}, err
 		}
 		h := block.Sum(chunk)
 		if err := s.blocks.Put(ctx, h, chunk); err != nil {

@@ -97,6 +97,12 @@ type Limits struct {
 	// requests per second disables the limit.
 	RequestsPerSecond float64 `toml:"requests_per_second"`
 	RequestsBurst     int     `toml:"requests_burst"`
+	// MaxConcurrentRequests bounds memory: every running S3 request may hold
+	// a block or two of 1 MiB. 0 disables the limit.
+	MaxConcurrentRequests int `toml:"max_concurrent_requests"`
+	// MinFreePercent of the data disk is kept free by refusing uploads, so
+	// deletes and garbage collection always have room to work. 0 disables it.
+	MinFreePercent int `toml:"min_free_percent"`
 }
 
 // Log configures structured logging.
@@ -164,6 +170,9 @@ func Default() Config {
 			BodyIdleTimeout:   Duration{60 * time.Second},
 			RequestsPerSecond: 500,
 			RequestsBurst:     1000,
+
+			MaxConcurrentRequests: 100,
+			MinFreePercent:        5,
 		},
 		Log: Log{Level: "info", Format: "text"},
 	}
@@ -321,6 +330,12 @@ func (l Limits) validate() []error {
 	}
 	if l.RequestsBurst < 1 {
 		errs = append(errs, fmt.Errorf("limits.requests_burst must be at least 1, got %d", l.RequestsBurst))
+	}
+	if l.MaxConcurrentRequests < 0 {
+		errs = append(errs, fmt.Errorf("limits.max_concurrent_requests must not be negative, got %d", l.MaxConcurrentRequests))
+	}
+	if l.MinFreePercent < 0 || l.MinFreePercent > 50 {
+		errs = append(errs, fmt.Errorf("limits.min_free_percent must be between 0 and 50, got %d", l.MinFreePercent))
 	}
 	if l.MaxHeaderBytes < MinHeaderBytes || l.MaxHeaderBytes > MaxHeaderBytes {
 		errs = append(errs, fmt.Errorf("limits.max_header_bytes must be between %d and %d, got %d",

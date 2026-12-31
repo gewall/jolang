@@ -20,12 +20,11 @@ prefer otherwise.
 
 ## Supported versions
 
-jolang has not reached v1.0. Until it does, only the latest commit on `main`
-receives security fixes. From v1.0 on, the latest minor release is supported.
+The latest minor release receives security fixes, as does `main`.
 
 ## Scope
 
-In scope: anything reachable through the S3 API or the Admin API, the on-disk
+In scope: anything reachable through the S3 API, the Admin API or the web UI, the on-disk
 format, and the release artifacts. Out of scope: attacks that need root on the
 host, and denial of service from traffic volume alone (put jolang behind a
 reverse proxy with rate limits).

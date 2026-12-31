@@ -353,6 +353,23 @@ func TestRunServer_CleansCrashLeftovers(t *testing.T) {
 	}
 }
 
+// Starting on an empty database would make the next sweep delete every block.
+func TestRunServer_RefusesBlocksWithoutMetadata(t *testing.T) {
+	cfg := writeConfig(t, "127.0.0.1:0", "127.0.0.1:0")
+	mustRun(t, cfg, "init")
+	data := filepath.Join(filepath.Dir(cfg), "data")
+	if err := os.MkdirAll(filepath.Join(data, "blocks", "ab"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := runServer(t.Context(), cfg, io.Discard, nil)
+	if err == nil || !strings.Contains(err.Error(), "restore-snapshot") {
+		t.Fatalf("server on blocks without meta.db: %v, want it refused with a hint", err)
+	}
+	if _, err := os.Stat(filepath.Join(data, "meta.db")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("an empty meta.db was created: %v", err)
+	}
+}
+
 func TestRunServer_WebUI(t *testing.T) {
 	cfg := writeConfig(t, "127.0.0.1:0", "127.0.0.1:0")
 	f, err := os.OpenFile(cfg, os.O_APPEND|os.O_WRONLY, 0o600)

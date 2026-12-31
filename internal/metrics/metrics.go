@@ -81,6 +81,22 @@ func New(counts func(context.Context) (Counts, error)) *Metrics {
 	return m
 }
 
+// WatchDisk adds gauges for the data disk, read at scrape time. A failing
+// usage reports -1, which an alert on low space also catches.
+func (m *Metrics) WatchDisk(usage func() (free, total uint64, err error)) {
+	gauge := func(name, help string, pick func(free, total uint64) uint64) {
+		m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: name, Help: help}, func() float64 {
+			free, total, err := usage()
+			if err != nil {
+				return -1
+			}
+			return float64(pick(free, total))
+		}))
+	}
+	gauge("jolang_disk_free_bytes", "Free space on the data disk.", func(free, _ uint64) uint64 { return free })
+	gauge("jolang_disk_size_bytes", "Size of the data disk.", func(_, total uint64) uint64 { return total })
+}
+
 // Handler serves the metrics in the Prometheus text format.
 func (m *Metrics) Handler() http.Handler {
 	return promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})

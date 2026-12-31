@@ -33,8 +33,9 @@ func newFakeRefs() *fakeRefs {
 	return &fakeRefs{refs: map[block.Hash]uint64{}, queue: map[block.Hash]time.Time{}}
 }
 
-func (f *fakeRefs) BlockRefs(_ context.Context, h block.Hash) (uint64, error) {
-	return f.refs[h], f.err
+func (f *fakeRefs) Collectable(_ context.Context, h block.Hash, cutoff time.Time) (bool, error) {
+	since, queued := f.queue[h]
+	return f.refs[h] == 0 && (!queued || since.Before(cutoff)), f.err
 }
 
 func (f *fakeRefs) GCQueue(_ context.Context, cutoff time.Time) ([]block.Hash, error) {
@@ -213,6 +214,8 @@ func TestCollectGarbage_SweepFindsOrphans(t *testing.T) {
 	recent := blocks.add("written by an upload in progress", now.Add(-time.Hour))
 	live := blocks.add("in use", old)
 	refs.refs[live] = 3
+	released := blocks.add("its object was deleted a minute ago", old)
+	refs.queue[released] = now.Add(-time.Minute)
 
 	without, err := newService(refs, blocks, Config{}).CollectGarbage(t.Context(), false)
 	if err != nil || without.Orphans != 0 || len(blocks.deleted) != 0 {
@@ -228,6 +231,9 @@ func TestCollectGarbage_SweepFindsOrphans(t *testing.T) {
 	}
 	if _, ok := blocks.files[recent]; !ok {
 		t.Fatal("a recent unreferenced block was swept")
+	}
+	if _, ok := blocks.files[released]; !ok {
+		t.Fatal("a block released within the grace period was swept")
 	}
 }
 
