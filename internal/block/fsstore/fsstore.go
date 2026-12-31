@@ -31,18 +31,28 @@ type Store struct {
 	blocks string
 	tmp    string
 	now    func() time.Time
+	sync   func(dir string) error
 	locks  [256]sync.Mutex // striped by the first hash byte
+
+	// durable marks the directories blocks/ab and blocks/ab/cd whose own
+	// entries this process has fsynced. Each is guarded by the lock of ab.
+	durableTop  [1 << 8]bool
+	durableLeaf [1 << 16]bool
 }
 
 var _ block.Store = (*Store)(nil)
 
 // New returns a Store rooted at dir, creating dir/blocks and dir/tmp.
 func New(dir string) (*Store, error) {
-	s := &Store{blocks: filepath.Join(dir, "blocks"), tmp: filepath.Join(dir, "tmp"), now: time.Now}
+	s := &Store{blocks: filepath.Join(dir, "blocks"), tmp: filepath.Join(dir, "tmp"), now: time.Now, sync: syncDir}
 	for _, d := range []string{s.blocks, s.tmp} {
 		if err := os.MkdirAll(d, dirMode); err != nil {
 			return nil, fmt.Errorf("create %s: %w", d, err)
 		}
+	}
+	// Also covers a meta.db that was just created next to blocks/.
+	if err := s.sync(dir); err != nil {
+		return nil, fmt.Errorf("sync %s: %w", dir, err)
 	}
 	return s, nil
 }
@@ -62,6 +72,10 @@ func (s *Store) Put(ctx context.Context, h block.Hash, data []byte) error {
 	defer lock.Unlock()
 
 	final := s.path(h)
+	dir := filepath.Dir(final)
+	if err := s.prepareDir(h, dir); err != nil {
+		return err
+	}
 	if _, err := os.Stat(final); err == nil {
 		// Content-addressed: same hash, same content. Touch it so a garbage
 		// collection in progress leaves it alone until our commit lands.
@@ -96,10 +110,6 @@ func (s *Store) Put(ctx context.Context, h block.Hash, data []byte) error {
 		return fmt.Errorf("close block %s: %w", h, err)
 	}
 
-	dir := filepath.Dir(final)
-	if err := os.MkdirAll(dir, dirMode); err != nil {
-		return fmt.Errorf("create block dir: %w", err)
-	}
 	if err := os.Rename(tmpName, final); err != nil {
 		// A concurrent Put of the same block may have won the race (Windows
 		// refuses to replace a file being renamed). Same hash, same content:
@@ -111,9 +121,39 @@ func (s *Store) Put(ctx context.Context, h block.Hash, data []byte) error {
 	}
 	committed = true
 	// Persist the new directory entry, otherwise a crash can lose the rename.
-	if err := syncDir(dir); err != nil {
+	if err := s.sync(dir); err != nil {
+		s.durableLeaf[leafIndex(h)] = false // the next Put of h must not trust the entry
 		return fmt.Errorf("sync block dir: %w", err)
 	}
+	return nil
+}
+
+func leafIndex(h block.Hash) int { return int(h[0])<<8 | int(h[1]) }
+
+// prepareDir creates the directory of h and, the first time this process
+// uses it, fsyncs it and its parents. Syncing only the new file's directory
+// is not enough: after a power loss the directory itself could be missing.
+// It also makes the entries of a process that crashed before its own sync
+// durable, before a Put relies on such a block being there. The caller holds
+// h's lock.
+func (s *Store) prepareDir(h block.Hash, dir string) error {
+	leaf := leafIndex(h)
+	if s.durableLeaf[leaf] {
+		return nil
+	}
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		return fmt.Errorf("create block dir: %w", err)
+	}
+	chain := []string{dir, filepath.Dir(dir)}
+	if !s.durableTop[h[0]] {
+		chain = append(chain, s.blocks)
+	}
+	for _, d := range chain {
+		if err := s.sync(d); err != nil {
+			return fmt.Errorf("sync block dir: %w", err)
+		}
+	}
+	s.durableTop[h[0]], s.durableLeaf[leaf] = true, true
 	return nil
 }
 
@@ -145,7 +185,7 @@ func (s *Store) Delete(ctx context.Context, h block.Hash, cutoff time.Time) (fre
 	if err := os.Remove(p); err != nil {
 		return 0, false, fmt.Errorf("remove block %s: %w", h, err)
 	}
-	if err := syncDir(filepath.Dir(p)); err != nil {
+	if err := s.sync(filepath.Dir(p)); err != nil {
 		return 0, false, fmt.Errorf("sync block dir: %w", err)
 	}
 	return info.Size(), true, nil

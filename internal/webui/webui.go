@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/gewall/jolang/internal/bucket"
+	"github.com/gewall/jolang/internal/diskspace"
 	"github.com/gewall/jolang/internal/keys"
 	"github.com/gewall/jolang/internal/maintenance"
 	"github.com/gewall/jolang/internal/meta"
@@ -339,6 +340,7 @@ var known = []struct {
 	{object.ErrInvalidKey, problem{http.StatusBadRequest, "That file name cannot be used."}},
 	{object.ErrEntityTooLarge, problem{http.StatusRequestEntityTooLarge, "The file is larger than 5 GiB. Upload it with an S3 client, which sends it in parts."}},
 	{object.ErrSizeMismatch, problem{http.StatusBadRequest, "The upload was cut short. Nothing was stored."}},
+	{diskspace.ErrLow, problem{http.StatusInsufficientStorage, "The server is almost out of disk space. Delete files or add space, then upload again."}},
 	{maintenance.ErrBusy, problem{http.StatusConflict, "Another job is still running. Wait for it to finish."}},
 	{maintenance.ErrUnknownJob, problem{http.StatusNotFound, "There is no such job."}},
 }

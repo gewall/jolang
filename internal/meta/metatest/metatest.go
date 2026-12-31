@@ -45,6 +45,7 @@ type Store interface {
 	BlockRefs(ctx context.Context, h block.Hash) (uint64, error)
 	PendingGC(ctx context.Context) ([]block.Hash, error)
 	GCQueue(ctx context.Context, cutoff time.Time) ([]block.Hash, error)
+	Collectable(ctx context.Context, h block.Hash, cutoff time.Time) (bool, error)
 	ForgetGC(ctx context.Context, h block.Hash) error
 	DeleteKey(ctx context.Context, id string) error
 }
@@ -602,6 +603,17 @@ func testGCQueue(t *testing.T, s Store) {
 	}
 
 	past := time.Now().Add(-time.Hour)
+	collectable := func(r block.Ref, cutoff time.Time) bool {
+		t.Helper()
+		ok, err := s.Collectable(ctx, r.Hash, cutoff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if collectable(a, past) || !collectable(a, time.Now().Add(time.Hour)) || !collectable(ref("never seen"), past) {
+		t.Fatal("Collectable must hold back a block released after the cutoff, and only that one")
+	}
 	if q, err := s.GCQueue(ctx, past); err != nil || len(q) != 0 {
 		t.Fatalf("queue before a cutoff in the past = %v, %v; want nothing yet", q, err)
 	}
@@ -623,6 +635,9 @@ func testGCQueue(t *testing.T, s Store) {
 	}
 	if q, _ := s.GCQueue(ctx, future); len(q) != 0 {
 		t.Fatalf("queue after forgetting = %v, want empty", q)
+	}
+	if collectable(a, future) {
+		t.Fatal("a referenced block is collectable")
 	}
 	if n := refCount(t, s, a); n != 1 {
 		t.Fatalf("ForgetGC changed a live block's references to %d", n)

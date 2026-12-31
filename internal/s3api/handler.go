@@ -61,6 +61,9 @@ type Options struct {
 	RootDomain string
 	// RateLimit, when set, is asked once per authenticated request.
 	RateLimit rateLimiter
+	// MaxInFlight caps authenticated requests served at once, each of which
+	// may hold a block in memory; more get SlowDown. Zero means no cap.
+	MaxInFlight int
 	// BodyIdleTimeout cuts a request or response body that makes no
 	// progress for this long. Zero disables it.
 	BodyIdleTimeout time.Duration
@@ -118,6 +121,7 @@ type api struct {
 	region     string
 	rootDomain string
 	limit      rateLimiter
+	inFlight   chan struct{} // nil when uncapped
 	logger     *slog.Logger
 }
 
@@ -133,6 +137,9 @@ func NewHandler(opts Options) http.Handler {
 		rootDomain: opts.RootDomain,
 		limit:      opts.RateLimit,
 		logger:     opts.Logger,
+	}
+	if opts.MaxInFlight > 0 {
+		a.inFlight = make(chan struct{}, opts.MaxInFlight)
 	}
 	if a.auth != nil && a.buckets != nil && a.objects != nil {
 		a.registerOps()
@@ -191,6 +198,15 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if a.limit != nil && !a.limit.Allow(id.AccessKeyID) {
 		writeError(w, r, ErrSlowDown)
 		return
+	}
+	if a.inFlight != nil {
+		select {
+		case a.inFlight <- struct{}{}:
+			defer func() { <-a.inFlight }()
+		default:
+			writeError(w, r, ErrSlowDown)
+			return
+		}
 	}
 	// The body is only trusted once its signed hash checked out at EOF.
 	r.Body = readCloser{Reader: id.VerifyBody(r.Body), Closer: r.Body}

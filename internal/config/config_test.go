@@ -67,6 +67,8 @@ max_header_bytes = 8192
 body_idle_timeout = "30s"
 requests_per_second = 50.5
 requests_burst = 100
+max_concurrent_requests = 20
+min_free_percent = 10
 
 [log]
 level = "debug"
@@ -99,6 +101,9 @@ format = "json"
 			BodyIdleTimeout:   Duration{30 * time.Second},
 			RequestsPerSecond: 50.5,
 			RequestsBurst:     100,
+
+			MaxConcurrentRequests: 20,
+			MinFreePercent:        10,
 		},
 		Log: Log{Level: "debug", Format: "json"},
 	}
@@ -149,6 +154,8 @@ func TestParse_RejectsInvalidConfig(t *testing.T) {
 		{"zero body idle timeout", line + "[limits]\nbody_idle_timeout = \"0s\"", "limits.body_idle_timeout must be greater than 0"},
 		{"negative request rate", line + "[limits]\nrequests_per_second = -1.0", "limits.requests_per_second must not be negative"},
 		{"zero burst", line + "[limits]\nrequests_burst = 0", "limits.requests_burst must be at least 1"},
+		{"negative concurrency", line + "[limits]\nmax_concurrent_requests = -1", "limits.max_concurrent_requests must not be negative"},
+		{"free space reserve too large", line + "[limits]\nmin_free_percent = 51", "limits.min_free_percent must be between"},
 		{"header limit too small", line + "[limits]\nmax_header_bytes = 1024", "limits.max_header_bytes must be between"},
 		{"header limit too large", line + "[limits]\nmax_header_bytes = 2097152", "limits.max_header_bytes must be between"},
 		{"unknown log level", line + "[log]\nlevel = \"trace\"", "log.level must be"},

@@ -3,6 +3,7 @@ package s3api
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -14,6 +15,9 @@ import (
 	"time"
 
 	"github.com/gewall/jolang/internal/auth"
+	"github.com/gewall/jolang/internal/diskspace"
+	"github.com/gewall/jolang/internal/meta"
+	"github.com/gewall/jolang/internal/object"
 )
 
 type countingLimiter struct {
@@ -48,6 +52,37 @@ func TestRateLimit_SlowDownAfterTheBudget(t *testing.T) {
 	if len(limiter.asked) != 3 || limiter.asked[0] != "JKOWNER" {
 		t.Fatalf("limiter asked %v, want JKOWNER three times", limiter.asked)
 	}
+}
+
+func TestMaxInFlight_SlowDownWhenBusy(t *testing.T) {
+	hs := newHarness()
+	entered, release := make(chan struct{}), make(chan struct{})
+	hs.objects.del = func(_, _ string) error {
+		entered <- struct{}{}
+		<-release
+		return nil
+	}
+	hs.h = NewHandler(Options{Region: "jolang", MaxInFlight: 1, Auth: hs.auth, Buckets: hs.buckets, Objects: hs.objects})
+	done := make(chan int, 1)
+	go func() { done <- hs.do("DELETE", "/photos/slow", "").Code }()
+	<-entered
+
+	wantError(t, hs.do("GET", "/", ""), http.StatusServiceUnavailable, "SlowDown")
+	close(release)
+	if code := <-done; code != http.StatusNoContent {
+		t.Fatalf("the running request got %d", code)
+	}
+	if rec := hs.do("GET", "/", ""); rec.Code != http.StatusOK {
+		t.Fatalf("request after the slot was freed got %d", rec.Code)
+	}
+}
+
+func TestDiskLow_IsInsufficientStorage(t *testing.T) {
+	hs := newHarness()
+	hs.objects.put = func(object.PutInput) (meta.Object, error) {
+		return meta.Object{}, fmt.Errorf("%w: 1 of 100 bytes free", diskspace.ErrLow)
+	}
+	wantError(t, hs.do("PUT", "/photos/a", "x"), http.StatusInsufficientStorage, "InsufficientStorage")
 }
 
 // stallServer serves h through withIdleTimeouts(idle).

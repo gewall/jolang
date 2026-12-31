@@ -52,6 +52,9 @@ func (s *Service) CreateUpload(ctx context.Context, in CreateUploadInput) (meta.
 	if userMetaSize(in.UserMeta) > MaxUserMetaSize {
 		return meta.Upload{}, ErrMetadataTooLarge
 	}
+	if err := s.checkSpace(); err != nil {
+		return meta.Upload{}, err
+	}
 	now := s.now().UTC()
 	id, err := s.newUploadID(now)
 	if err != nil {

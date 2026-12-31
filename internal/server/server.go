@@ -24,7 +24,7 @@ type Server struct {
 //
 // ReadTimeout and WriteTimeout are deliberately unset: object bodies can
 // legitimately take hours to stream. Slow clients are bounded by
-// ReadHeaderTimeout here and, from phase 2, by per-request body deadlines.
+// ReadHeaderTimeout here and by the handlers' body deadlines (package idle).
 func New(h http.Handler, lim config.Limits, logger *slog.Logger) *Server {
 	return &Server{
 		http: &http.Server{

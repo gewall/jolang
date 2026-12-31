@@ -25,7 +25,7 @@ Security and durability come before features:
 
 ## Status
 
-**Phase 3 of 4. Usable, but not production-ready before v1.0.**
+**Phase 4 of 4: hardening, on the way to v1.0.**
 
 | Phase | Scope | State |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ Security and durability come before features:
 | 1 | Buckets, objects, listing, SigV4 and presigned URLs, bbolt metadata, block store, sealed secrets | done |
 | 2 | Multipart, aws-chunked uploads, checksums, copy, virtual-host style, limits, fuzzing | done |
 | 3 | Admin API, garbage collection, scrub, snapshots, audit log, Prometheus metrics | done |
-| 4 | Hardening: crash testing, long fuzzing, off-site backups, v1.0 | next |
+| 4 | Hardening: crash testing, long fuzzing, security review, off-site backups, v1.0 | in progress |
 
 After v1.0: multi-node cluster, static website hosting and CORS,
 lifecycle rules, encryption at rest, object tagging.
@@ -88,8 +88,10 @@ server-side encryption, tagging, object lock. Requests for them get a clean
   - online snapshots of the metadata.
 - **Audit and metrics:** every request is logged with the access key that
   made it, and Prometheus metrics are served at `/metrics`.
-- **Request limits:** a rate limit per access key, and timeouts for slow or
-  stalled clients.
+- **Request limits:** a rate limit per access key, a cap on concurrent
+  requests, and timeouts for slow or stalled clients.
+- **Full disk:** uploads are refused with `507 InsufficientStorage` while less
+  than 5% of the disk is free, so deletes and garbage collection keep working.
 
 ## Quick start
 
@@ -275,7 +277,9 @@ The server runs these jobs on its own, one at a time:
 | Snapshot | 24h | Copies `meta.db` to `data_dir/snapshots/` without stopping writes, and keeps the newest `snapshot_keep` (7). |
 
 The grace period protects uploads that are still in flight: a block is never
-deleted while a client could still be writing an object that needs it.
+deleted while a client could still be writing an object that needs it. Blocks
+of deleted objects get the same grace period, counted from the delete, so a
+backup in progress or a recent snapshot still finds them.
 
 Set an interval to `0` to turn that job off. To run a job right away, use the
 matching command (`jolang gc`, `jolang scrub`, `jolang snapshot`).
@@ -356,9 +360,16 @@ shows the client IP.
 Worth alerting on:
 
 - `jolang_scrub_corrupt_blocks` or `jolang_scrub_missing_blocks` above zero;
-- `jolang_snapshot_last_success_timestamp_seconds` older than two days.
+- `jolang_snapshot_last_success_timestamp_seconds` older than two days;
+- `jolang_disk_free_bytes` below 10% of `jolang_disk_size_bytes`: uploads stop
+  at 5%.
 
 ## Backup and restore
+
+jolang runs on a single node: without an off-site backup, a dead disk means
+the data is gone. With Docker, [`deploy/backup.sh`](deploy/backup.sh) does all
+of this; see [Off-site backups](#off-site-backups). This section explains what
+a backup consists of.
 
 The data directory looks like this:
 
@@ -399,6 +410,9 @@ jolang scrub
 - it checks that the snapshot opens and has the right schema;
 - it refuses to run while the server still holds `meta.db`;
 - it keeps the old file as `meta.db.before-restore-<time>`.
+
+The server refuses to start when `blocks/` has data but `meta.db` is missing.
+Starting with empty metadata would turn every block into garbage.
 
 After a restore:
 
@@ -453,6 +467,59 @@ docker run --rm -v "$PWD/config:/etc/jolang:ro" -v "$PWD/data:/var/lib/jolang" \
   ghcr.io/gewall/jolang restore-snapshot /var/lib/jolang/snapshots/meta-20261222T030000Z.db
 docker compose start
 ```
+
+### Off-site backups
+
+`backup.sh` takes a metadata snapshot and copies it with every block to a
+[restic](https://restic.net) repository: encrypted, incremental, and kept for
+7 days, 4 weeks and 6 months. The repository can be any storage restic
+supports, as long as it is not on the same server.
+
+```sh
+cp backup.env.example backup.env && chmod 600 backup.env
+# edit backup.env: repository, its credentials, and a long random RESTIC_PASSWORD
+bash backup.sh --check
+```
+
+Then run it daily from cron, and look at the log now and then. Failures are
+logged as lines with `FAIL`:
+
+```
+30 19 * * * $HOME/apps/jolang/backup.sh >> $HOME/apps/jolang/backup.log 2>&1
+```
+
+Keep these two in a password manager, **not** on the server only:
+
+- `RESTIC_PASSWORD`: without it the backup cannot be decrypted;
+- `config/master.key`: without it no access key works after a recovery. The
+  backup leaves it out on purpose.
+
+#### Recovery on a new server
+
+CI runs exactly these steps for every change.
+
+1. Copy the files of `deploy/` to the new server, with your `backup.env`.
+2. Put the original master key in place, then create the rest of the config:
+
+   ```sh
+   mkdir config && cp /safe/place/master.key config/
+   bash setup.sh          # keeps the master key, creates a new admin token
+   ```
+
+3. Restore the newest backup and start:
+
+   ```sh
+   bash restore.sh        # or: restore.sh <restic snapshot ID>
+   docker compose up -d
+   docker exec --env-file admin.env jolang jolang scrub
+   ```
+
+   The scrub must report no corrupt and no missing block.
+4. Point DNS at the new server and set up [nginx](#nginx). Clients keep their
+   access keys.
+
+Practise this once a quarter on a spare machine. A backup that was never
+restored is a guess.
 
 ### Native install with systemd
 
@@ -657,7 +724,8 @@ bash scripts/cover.sh  # tests with -race (when cgo is available) and the 85% co
 golangci-lint run      # lint, including gosec and the package layering rules
 bash scripts/fuzz.sh   # fuzz the parsers (30s per target by default)
 bash scripts/gate.sh   # end to end: AWS CLI 5 GiB round trip, rclone 10k files, memory ceiling
-bash scripts/image-smoke.sh IMAGE  # setup, upload, restart and restore with a built image
+bash scripts/image-smoke.sh IMAGE  # setup, upload, restore, backup and recovery with a built image
+go test ./test/crash -v -rounds 1000 -timeout 60m  # SIGKILL the server 1000 times under load
 ```
 
 `make check` runs lint, coverage and govulncheck.
@@ -678,6 +746,30 @@ Rules every change follows:
   fakes, and cover failure paths and durability invariants.
 - **Coverage:** every package under `internal/` keeps at least 85% statement
   coverage.
+
+### Crash testing
+
+CI kills a running server 1000 times, at random moments, while clients upload,
+overwrite, copy, delete and assemble multipart uploads, and while garbage
+collection runs. After each restart, every acknowledged write must be there
+with the right content, and the metadata must match the blocks exactly.
+
+Killing a process does not simulate a power loss, because the kernel still
+writes out what it holds. For that, unit tests check that files and their
+directories are fsynced before the metadata commit.
+
+### Releases
+
+1. Fuzz every parser for 24 hours: `gh workflow run fuzz-long.yml`.
+2. Once CI is green on `main`, push a tag: `git tag -a v1.0.0 -m v1.0.0 && git push origin v1.0.0`.
+
+The release holds static Linux binaries, an SBOM, `SHA256SUMS` and signed
+provenance. To check a download:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify jolang-v1.0.0-linux-amd64 --repo gewall/jolang
+```
 
 ## Security
 

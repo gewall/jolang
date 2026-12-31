@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs a built image through the files in deploy/, as a user would: setup,
-# upload, restart, scrub, snapshot, restore. Usage: image-smoke.sh IMAGE
+# upload, restart, scrub, snapshot, restore, then off-site backup and disaster
+# recovery (deploy/backup.sh and restore.sh) onto an empty server. Usage: image-smoke.sh IMAGE
 # Needs: docker with compose, aws (CLI v2), curl, sudo.
 set -euo pipefail
 
@@ -18,6 +19,7 @@ cleanup() {
   status=$?
   [ "$status" -eq 0 ] || docker compose logs --tail 50 || true
   docker compose down -t 45 >/dev/null 2>&1 || true
+  docker volume rm jolang-restic-cache >/dev/null 2>&1 || true
   sudo rm -rf "$work"
 }
 trap cleanup EXIT
@@ -60,3 +62,38 @@ wait_healthy
 same
 admin scrub
 echo "ok: clean stop, restore, restart"
+
+# Disaster: everything on the server is lost except what the runbook says to
+# keep elsewhere: the master key, the backup and its password.
+mkdir offsite
+cat > backup.env <<ENV
+RESTIC_REPOSITORY=/offsite
+RESTIC_PASSWORD=smoke-test
+ENV
+chmod 600 backup.env
+echo "BACKUP_DOCKER_ARGS='-v $work/offsite:/offsite'" >> .env
+bash backup.sh --check
+head -c 5000000 /dev/urandom > second
+aws s3 cp --quiet second s3://smoke/second
+bash backup.sh # incremental, into the existing repository
+if RESTIC_OUT="$(sed -i 's/smoke-test/wrong/' backup.env; bash backup.sh 2>&1)"; then
+  echo "FAIL: backup with a wrong password succeeded: $RESTIC_OUT"; exit 1
+fi
+sed -i 's/wrong/smoke-test/' backup.env
+
+if bash restore.sh; then echo "FAIL: restore over a running server"; exit 1; fi
+docker compose down -t 45
+if bash restore.sh; then echo "FAIL: restore over existing data"; exit 1; fi
+sudo cp config/master.key kept.key
+sudo rm -rf config data admin.env
+mkdir config
+sudo mv kept.key config/master.key
+bash setup.sh
+bash restore.sh
+docker compose up -d
+wait_healthy
+same
+aws s3 cp --quiet s3://smoke/second back
+cmp second back
+admin scrub
+echo "ok: off-site backup, recovery on an empty server; the old access key still works"

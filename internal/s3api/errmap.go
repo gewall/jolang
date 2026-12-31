@@ -5,6 +5,7 @@ import (
 
 	"github.com/gewall/jolang/internal/auth"
 	"github.com/gewall/jolang/internal/bucket"
+	"github.com/gewall/jolang/internal/diskspace"
 	"github.com/gewall/jolang/internal/meta"
 	"github.com/gewall/jolang/internal/object"
 )
@@ -38,6 +39,8 @@ var errorMap = []struct {
 	{meta.ErrBucketNotEmpty, ErrBucketNotEmpty, false},
 	{meta.ErrObjectNotFound, ErrNoSuchKey, false},
 	{meta.ErrUploadNotFound, ErrNoSuchUpload, false},
+
+	{diskspace.ErrLow, ErrInsufficientStorage, false},
 
 	{object.ErrInvalidKey, ErrInvalidArgument, true},
 	{object.ErrKeyTooLong, ErrKeyTooLong, false},

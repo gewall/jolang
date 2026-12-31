@@ -43,6 +43,9 @@ func (s *Service) Copy(ctx context.Context, in CopyInput) (meta.Object, error) {
 	if err != nil {
 		return meta.Object{}, err
 	}
+	if err := s.checkSpace(); err != nil {
+		return meta.Object{}, err
+	}
 	dst := src
 	dst.Bucket, dst.Key = in.DstBucket, in.DstKey
 	dst.Modified = s.now().UTC().Truncate(time.Millisecond)

@@ -26,7 +26,7 @@ import (
 )
 
 // maintEnv is a full stack plus direct access to its block store and a
-// maintenance service whose grace period has already passed for every block.
+// maintenance service.
 type maintEnv struct {
 	client *s3.Client
 	blocks *fsstore.Store
@@ -35,6 +35,11 @@ type maintEnv struct {
 }
 
 func setupMaintenance(t *testing.T) maintEnv {
+	t.Helper()
+	return setupMaintenanceGrace(t, -time.Second) // every block is past its grace period
+}
+
+func setupMaintenanceGrace(t *testing.T, grace time.Duration) maintEnv {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -61,10 +66,25 @@ func setupMaintenance(t *testing.T) maintEnv {
 	}))
 	t.Cleanup(srv.Close)
 	maint := maintenance.NewService(db, blocks, db, maintenance.Config{
-		Grace:       -time.Second, // every block is past its grace period
+		Grace:       grace,
 		SnapshotDir: filepath.Join(dir, "snapshots"), SnapshotKeep: 2,
 	}, slog.New(slog.DiscardHandler), time.Now)
 	return maintEnv{client: newClient(srv.URL, creds), blocks: blocks, maint: maint, dir: dir}
+}
+
+// ageBlocks backdates every block file.
+func (e maintEnv) ageBlocks(t *testing.T, age time.Duration) {
+	t.Helper()
+	old := time.Now().Add(-age)
+	err := filepath.WalkDir(filepath.Join(e.dir, "blocks"), func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		return os.Chtimes(p, old, old)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (e maintEnv) blockFiles(t *testing.T) (int, int64) {
@@ -224,5 +244,27 @@ func TestSnapshot_CopiesLiveMetadata(t *testing.T) {
 	defer snap.Close()
 	if o, err := snap.GetObject(t.Context(), "photos", "a.txt"); err != nil || o.Size != int64(len("in the snapshot")) {
 		t.Fatalf("snapshot object = %+v, %v", o, err)
+	}
+}
+
+// A deleted object's blocks are as old as the object, but became garbage
+// only now. A sweep must give them the full grace period all the same:
+// backups and restored snapshots rely on it.
+func TestGarbageCollection_SweepHonoursGraceOfDeletedObjects(t *testing.T) {
+	e := setupMaintenanceGrace(t, time.Hour)
+	mustCreateBucket(t, e.client, "photos")
+	mustPut(t, e.client, "photos", "old.bin", payload(2*mib))
+	e.ageBlocks(t, 72*time.Hour)
+	before, _ := e.blockFiles(t)
+	if _, err := e.client.DeleteObject(t.Context(), &s3.DeleteObjectInput{Bucket: aws.String("photos"), Key: aws.String("old.bin")}); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := e.maint.CollectGarbage(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := e.blockFiles(t); after != before || r.Orphans != 0 {
+		t.Fatalf("%d of %d blocks left right after the delete (%+v); want all kept for the grace period", after, before, r)
 	}
 }

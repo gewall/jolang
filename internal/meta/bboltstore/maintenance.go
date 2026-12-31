@@ -31,6 +31,22 @@ func (s *Store) GCQueue(ctx context.Context, cutoff time.Time) ([]block.Hash, er
 	return out, err
 }
 
+// Collectable reports whether h has no references and, if it is queued, was
+// queued before cutoff. A block that is neither referenced nor queued never
+// had a reference: an upload wrote it and did not commit.
+func (s *Store) Collectable(ctx context.Context, h block.Hash, cutoff time.Time) (bool, error) {
+	var ok bool
+	err := view(ctx, s.db, func(tx *bbolt.Tx) error {
+		if tx.Bucket(bktRefs).Get(h[:]) != nil {
+			return nil
+		}
+		since := tx.Bucket(bktGC).Get(h[:])
+		ok = since == nil || binary.BigEndian.Uint64(since) < uint64(cutoff.UnixNano()) // #nosec G115 -- times after 1970.
+		return nil
+	})
+	return ok, err
+}
+
 // ForgetGC drops h from the garbage-collection queue once its file is gone.
 // It keeps the entry if h is referenced again: then it is not garbage.
 func (s *Store) ForgetGC(ctx context.Context, h block.Hash) error {

@@ -18,7 +18,9 @@ import (
 )
 
 type refStore interface {
-	BlockRefs(ctx context.Context, h block.Hash) (uint64, error)
+	// Collectable reports whether nothing references h, and nothing has
+	// since before cutoff.
+	Collectable(ctx context.Context, h block.Hash, cutoff time.Time) (bool, error)
 	GCQueue(ctx context.Context, cutoff time.Time) ([]block.Hash, error)
 	ForgetGC(ctx context.Context, h block.Hash) error
 	ScanRefs(ctx context.Context, fn func(h block.Hash, refs uint64) error) error
@@ -141,15 +143,17 @@ func (s *Service) CollectGarbage(ctx context.Context, sweep bool) (GCReport, err
 	return r, nil
 }
 
-// deleteIfUnreferenced checks the reference count, then lets the block
-// store delete the file only if it is older than cutoff. A referenced block
-// is reported as not gone, so it stays queued until its references settle.
+// deleteIfUnreferenced deletes h only if it has been unreferenced since
+// before cutoff and its file is older than cutoff too. Both matter: a block
+// of an object deleted a minute ago is an old file but fresh garbage, and
+// readers, copies and backups may still need it. Any other block is reported
+// as not gone, so it stays queued until its references settle.
 func (s *Service) deleteIfUnreferenced(ctx context.Context, h block.Hash, cutoff time.Time) (int64, bool, error) {
-	n, err := s.refs.BlockRefs(ctx, h)
+	ok, err := s.refs.Collectable(ctx, h, cutoff)
 	if err != nil {
 		return 0, false, fmt.Errorf("refs of %s: %w", h, err)
 	}
-	if n > 0 {
+	if !ok {
 		return 0, false, nil
 	}
 	freed, gone, err := s.blocks.Delete(ctx, h, cutoff)
